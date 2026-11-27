@@ -1,0 +1,212 @@
+@import "tailwindcss";
+@import "./styles/tokens.css";
+
+html,
+body {
+  background-color: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  font-synthesis: none;
+  overflow-x: clip;
+  margin: 0;
+  padding: 0;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--color-accent) 32%, transparent);
+  color: var(--color-ink);
+}
+
+/* Display & tabular figures */
+.kiln-display {
+  font-family: var(--font-display);
+  font-weight: var(--display-weight);
+  letter-spacing: var(--tracking-display);
+  line-height: 1.15;
+  color: var(--color-ink);
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.kiln-figure {
+  font-family: var(--font-outlier);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.kiln-mono {
+  font-family: var(--font-outlier);
+}
+
+/* Depth through surface contrast + soft shadow, minimal borders */
+.kiln-well {
+  background-color: var(--color-paper-2);
+  border: none;
+  border-radius: var(--radius-well);
+  box-shadow: var(--shadow-soft);
+}
+
+.kiln-seam {
+  border-color: var(--color-rule);
+}
+
+.kiln-photo {
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-soft);
+}
+
+/* Inputs — recessed surface, subtle edge, clean focus */
+.kiln-input {
+  background-color: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-field-edge);
+  border-radius: var(--radius-input);
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 0.85rem;
+  min-height: 34px;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+  transition: background-color var(--dur-short) var(--ease-out),
+    border-color var(--dur-short) var(--ease-out);
+}
+
+.kiln-input::placeholder {
+  color: var(--color-muted);
+}
+
+.kiln-input:hover:not(:disabled) {
+  background-color: var(--color-paper-3);
+}
+
+.kiln-input:focus-visible {
+  background-color: var(--color-paper-3);
+  border-color: rgba(255, 255, 255, 0.14);
+  outline-color: var(--color-focus);
+}
+
+.kiln-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Controls — clean pill surfaces without harsh outlines */
+.kiln-btn-ember {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  min-height: 38px;
+  padding: 0 var(--space-md);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  color: var(--color-accent-ink);
+  font-weight: 600;
+  font-size: 0.85rem;
+  border: none;
+  cursor: pointer;
+  box-shadow: 0 4px 14px color-mix(in oklab, var(--color-accent) 26%, transparent);
+  transition: background-color var(--dur-short) var(--ease-out),
+    transform var(--dur-micro) var(--ease-out),
+    opacity var(--dur-micro) var(--ease-out);
+}
+
+.kiln-btn-ember:hover:not(:disabled) {
+  background-color: var(--color-accent-hover);
+}
+
+.kiln-btn-ember:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.kiln-btn-ember:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.kiln-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 var(--space-sm);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-paper-2);
+  color: var(--color-ink-2);
+  font-weight: 500;
+  font-size: 0.8rem;
+  border: none;
+  cursor: pointer;
+  transition: background-color var(--dur-short) var(--ease-out),
+    color var(--dur-short) var(--ease-out),
+    transform var(--dur-micro) var(--ease-out),
+    opacity var(--dur-micro) var(--ease-out);
+}
+
+.kiln-btn-ghost:hover:not(:disabled) {
+  background-color: var(--color-paper-3);
+  color: var(--color-ink);
+}
+
+.kiln-btn-ghost:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.kiln-btn-ghost:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.kiln-btn-ghost[aria-pressed="true"],
+.kiln-btn-ghost.is-selected {
+  background-color: var(--color-accent);
+  color: var(--color-accent-ink);
+  font-weight: 600;
+}
+
+.kiln-range {
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.kiln-heat-bar {
+  background: linear-gradient(to right, var(--heat-2), var(--heat-3), var(--heat-5));
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+label:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.kiln-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.kiln-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.kiln-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,53 @@
+/* DK Music Studio — Obsidian Dark DAW Tokens */
+:root {
+  --color-paper: oklch(13.5% 0.004 260);
+  --color-paper-2: oklch(17.5% 0.005 260);
+  --color-paper-3: oklch(21.5% 0.006 260);
+  --color-ink: oklch(96% 0.003 260);
+  --color-ink-2: oklch(84% 0.006 260);
+  --color-muted: oklch(64% 0.01 260);
+  --color-rule: rgba(255, 255, 255, 0.055);
+  --color-field-edge: rgba(255, 255, 255, 0.06);
+  --color-accent: oklch(70.5% 0.213 47.604);
+  --color-accent-hover: oklch(75% 0.213 47.604);
+  --color-accent-ink: oklch(14% 0.01 47);
+  --color-focus: oklch(74% 0.2 50);
+  --color-ok: oklch(68% 0.16 150);
+  --color-err: oklch(65% 0.2 25);
+
+  --heat-0: oklch(14% 0.005 260);
+  --heat-1: oklch(35% 0.12 35);
+  --heat-2: oklch(55% 0.18 42);
+  --heat-3: oklch(70.5% 0.213 47.604);
+  --heat-4: oklch(78% 0.18 55);
+  --heat-5: oklch(88% 0.12 72);
+  --heat-6: oklch(96% 0.03 85);
+
+  --font-display: "Inter", system-ui, -apple-system, sans-serif;
+  --font-body: "Inter", system-ui, -apple-system, sans-serif;
+  --font-outlier: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --display-weight: 600;
+  --tracking-display: -0.02em;
+
+  --radius-card: 16px;
+  --radius-well: 12px;
+  --radius-input: 9px;
+  --radius-pill: 999px;
+  --rule-hair: 1px;
+
+  --space-3xs: 2px;
+  --space-2xs: 4px;
+  --space-xs: 8px;
+  --space-sm: 12px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 40px;
+
+  --shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.18);
+
+  --dur-micro: 120ms;
+  --dur-short: 180ms;
+  --dur-long: 320ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
