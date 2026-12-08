@@ -9,6 +9,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import type { SystemStatus, Track } from "../types/studio";
+import type { WorkspaceMode } from "../lib/storage";
 
 interface TopTransportBarProps {
   status: SystemStatus | null;
@@ -20,6 +21,8 @@ interface TopTransportBarProps {
   activeQueueCount: number;
   leftRailOpen: boolean;
   rightDrawerOpen: boolean;
+  workspace: WorkspaceMode;
+  onWorkspaceChange: (workspace: WorkspaceMode) => void;
   onToggleLeftRail: () => void;
   onToggleRightDrawer: () => void;
   onTogglePlay: () => void;
@@ -45,6 +48,8 @@ export function TopTransportBar({
   activeQueueCount,
   leftRailOpen,
   rightDrawerOpen,
+  workspace,
+  onWorkspaceChange,
   onToggleLeftRail,
   onToggleRightDrawer,
   onTogglePlay,
@@ -54,33 +59,68 @@ export function TopTransportBar({
 }: TopTransportBarProps) {
   const total = duration > 0 ? duration : track?.duration || 0;
   const ready = Boolean(status?.ready);
+  const studio = workspace === "studio";
 
   return (
     <header
       className="h-14 shrink-0 border-b kiln-seam px-3 sm:px-4 flex items-center justify-between gap-3"
       style={{ backgroundColor: "var(--color-paper)" }}
     >
-      {/* Left: Inspector toggle + Wordmark */}
+      {/* Left: Inspector toggle + Wordmark + Workspace switch */}
       <div className="flex items-center gap-2.5 shrink-0">
-        <button
-          type="button"
-          onClick={onToggleRightDrawer}
-          aria-pressed={rightDrawerOpen}
-          aria-label="Toggle parameters drawer"
-          title="Toggle parameters, logs & models"
-          className="kiln-btn-ghost px-2.5"
-        >
-          <PanelLeft className="w-4 h-4" />
-          <span className="hidden sm:inline">Controls</span>
-        </button>
+        {!studio && (
+          <button
+            type="button"
+            onClick={onToggleRightDrawer}
+            aria-pressed={rightDrawerOpen}
+            aria-label="Toggle parameters drawer"
+            title="Toggle parameters, logs & models"
+            className="kiln-btn-ghost px-2.5"
+          >
+            <PanelLeft className="w-4 h-4" />
+            <span className="hidden sm:inline">Controls</span>
+          </button>
+        )}
 
         <div className="flex items-baseline gap-2 pl-1">
           <span className="kiln-display text-lg">DK Studio</span>
+        </div>
+
+        <div
+          role="group"
+          aria-label="Workspace"
+          className="flex items-center gap-0.5 p-0.5 rounded-full shrink-0"
+          style={{ backgroundColor: "var(--color-paper-2)" }}
+        >
+          <button
+            type="button"
+            aria-pressed={workspace === "compose"}
+            onClick={() => onWorkspaceChange("compose")}
+            className="kiln-btn-ghost px-2 text-[11px]"
+            style={{ minHeight: 24 }}
+          >
+            Compose
+          </button>
+          <button
+            type="button"
+            aria-pressed={workspace === "studio"}
+            onClick={() => onWorkspaceChange("studio")}
+            className="kiln-btn-ghost px-2 text-[11px]"
+            style={{ minHeight: 24 }}
+          >
+            Studio
+          </button>
         </div>
       </div>
 
       {/* Center: Integrated Transport */}
       <div className="flex-1 max-w-2xl flex items-center gap-2.5 min-w-0">
+        {studio ? (
+          <span className="text-xs truncate" style={{ color: "var(--color-muted)" }}>
+            Studio workspace · arrange, mix and export your project
+          </span>
+        ) : (
+          <>
         <button
           type="button"
           disabled={!track}
@@ -181,6 +221,8 @@ export function TopTransportBar({
             Select or generate a track to load transport
           </span>
         )}
+          </>
+        )}
       </div>
 
       {/* Right: Queue & Hardware Status + Tracks Toggle */}
@@ -208,17 +250,19 @@ export function TopTransportBar({
           </span>
         </button>
 
-        <button
-          type="button"
-          onClick={onToggleLeftRail}
-          aria-pressed={leftRailOpen}
-          aria-label="Toggle track library"
-          title="Toggle tracks & queue"
-          className="kiln-btn-ghost px-2.5"
-        >
-          <span className="hidden sm:inline">Library</span>
-          <PanelRight className="w-4 h-4" />
-        </button>
+        {!studio && (
+          <button
+            type="button"
+            onClick={onToggleLeftRail}
+            aria-pressed={leftRailOpen}
+            aria-label="Toggle track library"
+            title="Toggle tracks & queue"
+            className="kiln-btn-ghost px-2.5"
+          >
+            <span className="hidden sm:inline">Library</span>
+            <PanelRight className="w-4 h-4" />
+          </button>
+        )}
       </div>
     </header>
   );

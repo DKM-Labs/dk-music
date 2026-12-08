@@ -17,10 +17,14 @@ class CoverRequest(BaseModel):
 
 
 @router.post("/upload-audio")
-async def upload_audio(file: UploadFile = File(...)):
+async def upload_audio(request: Request, file: UploadFile = File(...)):
     payload = await file.read()
     try:
-        return save_and_convert_upload(file.filename or "audio.wav", payload)
+        return save_and_convert_upload(
+            file.filename or "audio.wav",
+            payload,
+            upload_dir=request.app.state.uploads_dir,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

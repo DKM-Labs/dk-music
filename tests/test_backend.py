@@ -1309,5 +1309,798 @@ def test_training_log_stream_stops_when_run_deleted(tmp_path: Path, monkeypatch)
     assert any('"done": true' in chunk for chunk in chunks)
 
 
+# ---------------------------------------------------------------------------
+# DK Studio projects / mixdown
+# ---------------------------------------------------------------------------
+
+def _make_studio_app(tmp_path: Path):
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    (dist_dir / "index.html").write_text("<html><body>DK Test</body></html>", encoding="utf-8")
+    app = create_app(
+        db_path=tmp_path / "studio.db",
+        outputs_dir=out_dir,
+        frontend_dist_dir=dist_dir,
+        uploads_dir=tmp_path / "uploads",
+        start_engine=False,
+        engine_instance=FakeEngine(out_dir),
+    )
+    return app, out_dir
+
+
+def _write_asset(out_dir: Path, project_id: str, name: str, data: np.ndarray, sr: int = 48000) -> str:
+    assets = out_dir / "project_assets" / project_id
+    assets.mkdir(parents=True, exist_ok=True)
+    sf.write(str(assets / name), data, sr, subtype="FLOAT")
+    return f"outputs/project_assets/{project_id}/{name}"
+
+
+def test_studio_project_track_clip_crud(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        res = client.post("/api/projects", json={"name": "My Song", "bpm": 128})
+        assert res.status_code == 201
+        project = res.json()
+        pid = project["id"]
+        assert project["name"] == "My Song"
+        assert project["bpm"] == 128.0
+        assert project["sample_rate"] == 48000
+        assert project["master_gain"] == 1.0
+        assert project["duration"] == 0.0
+        assert project["tracks"] == []
+
+        track = client.post(
+            f"/api/projects/{pid}/tracks",
+            json={"name": "Drums", "kind": "audio", "color": "#ff5500"},
+        ).json()
+        tid = track["id"]
+        assert track["project_id"] == pid
+        assert track["name"] == "Drums"
+        assert track["color"] == "#ff5500"
+        assert track["volume"] == 1.0
+        assert track["pan"] == 0.0
+        assert track["muted"] is False
+        assert track["soloed"] is False
+        assert track["position"] == 0
+        assert track["clips"] == []
+
+        source = _write_asset(out_dir, pid, "clip_1.wav", np.full((96000, 2), 0.25, dtype=np.float32))
+        clip_res = client.post(
+            f"/api/projects/{pid}/tracks/{tid}/clips",
+            json={
+                "source": source,
+                "start_sec": 1.0,
+                "duration_sec": 2.0,
+                "gain": 0.8,
+                "fade_in": 0.1,
+                "fade_out": 0.2,
+            },
+        )
+        assert clip_res.status_code == 200, clip_res.text
+        clip = clip_res.json()
+        assert clip["track_id"] == tid
+        assert clip["source"] == source
+        assert clip["start_sec"] == 1.0
+        assert clip["offset_sec"] == 0.0
+        assert clip["duration_sec"] == 2.0
+        assert clip["gain"] == 0.8
+        assert clip["fade_in"] == 0.1
+        assert clip["fade_out"] == 0.2
+
+        detail = client.get(f"/api/projects/{pid}").json()
+        assert abs(detail["duration"] - 3.0) < 1e-6
+        assert len(detail["tracks"]) == 1
+        assert detail["tracks"][0]["id"] == tid
+        assert len(detail["tracks"][0]["clips"]) == 1
+        assert detail["tracks"][0]["clips"][0]["id"] == clip["id"]
+
+        summary = client.get("/api/projects").json()
+        assert len(summary) == 1
+        assert summary[0]["id"] == pid
+        assert summary[0]["track_count"] == 1
+        assert summary[0]["clip_count"] == 1
+        assert abs(summary[0]["duration"] - 3.0) < 1e-6
+
+        patched = client.patch(
+            f"/api/projects/{pid}",
+            json={"name": "Renamed", "bpm": 90, "master_gain": 0.8},
+        ).json()
+        assert patched["name"] == "Renamed"
+        assert patched["bpm"] == 90.0
+        assert patched["master_gain"] == 0.8
+
+        patched_track = client.patch(
+            f"/api/projects/{pid}/tracks/{tid}",
+            json={"volume": 0.5, "pan": -0.5, "muted": True, "position": 2},
+        ).json()
+        assert patched_track["volume"] == 0.5
+        assert patched_track["pan"] == -0.5
+        assert patched_track["muted"] is True
+        assert patched_track["position"] == 2
+
+        patched_clip = client.patch(
+            f"/api/projects/{pid}/clips/{clip['id']}",
+            json={"start_sec": 0.5, "gain": 0.5},
+        ).json()
+        assert patched_clip["start_sec"] == 0.5
+        assert patched_clip["gain"] == 0.5
+
+        # Validation
+        assert client.post("/api/projects", json={"bpm": 0}).status_code == 400
+        assert client.patch(f"/api/projects/{pid}", json={"bpm": -1}).status_code == 400
+        assert client.patch(f"/api/projects/{pid}/tracks/{tid}", json={"volume": 3}).status_code == 400
+        assert client.patch(f"/api/projects/{pid}/tracks/{tid}", json={"pan": 2}).status_code == 400
+        assert client.patch(f"/api/projects/{pid}/clips/{clip['id']}", json={"duration_sec": 0}).status_code == 400
+        assert client.patch(f"/api/projects/{pid}/clips/{clip['id']}", json={"fade_in": 5}).status_code == 400
+
+        # Cross-project ids are rejected
+        other = client.post("/api/projects", json={"name": "Other"}).json()
+        assert client.patch(f"/api/projects/{other['id']}/tracks/{tid}", json={"volume": 1}).status_code == 404
+        assert client.delete(f"/api/projects/{other['id']}/clips/{clip['id']}").status_code == 404
+
+        assert client.delete(f"/api/projects/{pid}/clips/{clip['id']}").json() == {"deleted": True, "id": clip["id"]}
+        assert client.get(f"/api/projects/{pid}").json()["tracks"][0]["clips"] == []
+        assert client.delete(f"/api/projects/{pid}/tracks/{tid}").json() == {"deleted": True, "id": tid}
+        assert client.delete(f"/api/projects/{pid}").json() == {"deleted": True, "id": pid}
+        assert client.get(f"/api/projects/{pid}").status_code == 404
+
+
+def test_studio_import_track_copies_asset(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    src = out_dir / "ace_studio_source.wav"
+    sf.write(str(src), np.full((96000, 2), 0.3, dtype=np.float32), 48000)
+    with TestClient(app) as client:
+        library = next(t for t in client.get("/api/tracks").json() if t["filename"] == src.name)
+        pid = client.post("/api/projects", json={"name": "Import Test"}).json()["id"]
+
+        res = client.post(
+            f"/api/projects/{pid}/import-track",
+            json={"track_id": library["id"], "track_name": "Imported"},
+        )
+        assert res.status_code == 200, res.text
+        detail = res.json()
+        assert len(detail["tracks"]) == 1
+        track = detail["tracks"][0]
+        assert track["name"] == "Imported"
+        assert len(track["clips"]) == 1
+        clip = track["clips"][0]
+        assert clip["source"] == f"outputs/project_assets/{pid}/{src.name}"
+        assert clip["start_sec"] == 0.0
+        assert clip["offset_sec"] == 0.0
+        assert abs(clip["duration_sec"] - 2.0) < 1e-6
+
+        copied = out_dir / "project_assets" / pid / src.name
+        assert copied.is_file()
+        original, sr_a = sf.read(str(src))
+        duplicate, sr_b = sf.read(str(copied))
+        assert sr_a == sr_b == 48000
+        assert np.array_equal(original, duplicate)
+
+        # A second import gets a unique filename instead of overwriting.
+        client.post(f"/api/projects/{pid}/import-track", json={"track_id": library["id"]})
+        names = sorted(p.name for p in (out_dir / "project_assets" / pid).iterdir())
+        assert names == [src.name, f"{src.stem}_1{src.suffix}"]
+
+        # Asset reservation is atomic: concurrent callers never share a path.
+        from concurrent.futures import ThreadPoolExecutor
+
+        from backend import studio_service
+
+        race_dir = tmp_path / "race_assets"
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            reserved = list(pool.map(lambda _: studio_service.unique_asset_path(race_dir, "same.wav"), range(8)))
+        assert len(set(reserved)) == 8
+        assert all(p.is_file() for p in reserved)
+
+        assert client.post("/api/projects/nope/import-track", json={"track_id": library["id"]}).status_code == 404
+        assert client.post(f"/api/projects/{pid}/import-track", json={"track_id": "missing"}).status_code == 404
+
+
+def test_studio_mixdown_samples_gains_fades(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Mix"}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={"name": "Audio"}).json()["id"]
+
+        for name, data in (
+            ("a.wav", np.full((24000, 2), 1.0, dtype=np.float32)),
+            ("b.wav", np.full((12000, 2), 0.4, dtype=np.float32)),
+            ("c.wav", np.full((48000, 2), 1.0, dtype=np.float32)),
+        ):
+            _write_asset(out_dir, pid, name, data)
+
+        for name, start, gain, fade_in, fade_out, duration in (
+            ("a.wav", 1.0, 0.5, 0.0, 0.0, 0.5),
+            ("b.wav", 0.0, 1.0, 0.0, 0.0, 0.25),
+            ("c.wav", 2.0, 1.0, 0.5, 0.5, 1.0),
+        ):
+            res = client.post(
+                f"/api/projects/{pid}/tracks/{tid}/clips",
+                json={
+                    "source": f"outputs/project_assets/{pid}/{name}",
+                    "start_sec": start,
+                    "duration_sec": duration,
+                    "gain": gain,
+                    "fade_in": fade_in,
+                    "fade_out": fade_out,
+                },
+            )
+            assert res.status_code == 200, res.text
+
+        res = client.post(f"/api/projects/{pid}/export", json={})
+        assert res.status_code == 200, res.text
+        exported = res.json()
+        assert exported["sample_rate"] == 48000
+        assert exported["channels"] == 2
+        assert abs(exported["duration"] - 3.0) < 1e-6
+        assert exported["url"] == f"/outputs/{exported['filename']}"
+        assert exported["size_mb"] >= 0
+
+        data, sr = sf.read(str(out_dir / exported["filename"]), always_2d=True)
+        assert sr == 48000
+        assert data.shape == (144000, 2)
+
+        def at(sec: float) -> float:
+            return float(np.mean(data[int(round(sec * 48000))]))
+
+        assert abs(at(0.1) - 0.4) < 1e-3       # clip B window
+        assert abs(at(0.5)) < 1e-3              # silence between B and A
+        assert abs(at(1.25) - 0.5) < 1e-3       # clip A with gain 0.5
+        assert abs(at(1.75)) < 1e-3             # after clip A
+        assert abs(at(2.05) - 0.1) < 5e-3       # fade-in ramp
+        assert abs(at(2.25) - 0.5) < 5e-3       # fade-in complete
+        assert abs(at(2.5) - 1.0) < 5e-3        # between fades
+        assert abs(at(2.75) - 0.5) < 5e-3       # fade-out ramp
+        assert abs(at(2.95) - 0.1) < 5e-3       # fade-out tail
+        assert abs(at(2.999)) < 5e-3            # end of clip
+
+
+def test_studio_mute_solo_and_pan(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={}).json()["id"]
+        track_a = client.post(f"/api/projects/{pid}/tracks", json={"name": "A"}).json()["id"]
+        track_b = client.post(f"/api/projects/{pid}/tracks", json={"name": "B"}).json()["id"]
+
+        _write_asset(out_dir, pid, "a.wav", np.full((24000, 2), 0.5, dtype=np.float32))
+        _write_asset(out_dir, pid, "b.wav", np.full((24000, 2), 0.25, dtype=np.float32))
+        client.post(
+            f"/api/projects/{pid}/tracks/{track_a}/clips",
+            json={"source": f"outputs/project_assets/{pid}/a.wav", "duration_sec": 0.5},
+        )
+        client.post(
+            f"/api/projects/{pid}/tracks/{track_b}/clips",
+            json={"source": f"outputs/project_assets/{pid}/b.wav", "duration_sec": 0.5},
+        )
+
+        def export() -> np.ndarray:
+            res = client.post(f"/api/projects/{pid}/export", json={})
+            assert res.status_code == 200, res.text
+            data, _ = sf.read(str(out_dir / res.json()["filename"]), always_2d=True)
+            return data
+
+        both = export()
+        assert abs(float(both[1000, 0]) - 0.75) < 1e-3
+        assert abs(float(both[1000, 1]) - 0.75) < 1e-3
+
+        client.patch(f"/api/projects/{pid}/tracks/{track_b}", json={"muted": True})
+        muted = export()
+        assert abs(float(muted[1000, 0]) - 0.5) < 1e-3
+
+        client.patch(f"/api/projects/{pid}/tracks/{track_b}", json={"muted": False, "soloed": True})
+        soloed = export()
+        assert abs(float(soloed[1000, 0]) - 0.25) < 1e-3
+
+        client.patch(f"/api/projects/{pid}/tracks/{track_b}", json={"soloed": False})
+        client.patch(f"/api/projects/{pid}/tracks/{track_a}", json={"pan": -0.8})
+        panned = export()
+        left = float(np.mean(np.abs(panned[:, 0])))
+        right = float(np.mean(np.abs(panned[:, 1])))
+        assert left > right * 1.5
+
+        client.patch(f"/api/projects/{pid}/tracks/{track_a}", json={"pan": 0.9})
+        panned_right = export()
+        assert float(np.mean(np.abs(panned_right[:, 1]))) > float(np.mean(np.abs(panned_right[:, 0])))
+
+        # Mute wins over solo: soloing a muted track must not silence the mix.
+        client.patch(f"/api/projects/{pid}/tracks/{track_a}", json={"pan": 0.0})
+        client.patch(f"/api/projects/{pid}/tracks/{track_b}", json={"soloed": True, "muted": True})
+        mute_wins = export()
+        assert abs(float(mute_wins[1000, 0]) - 0.5) < 1e-3
+        assert abs(float(mute_wins[1000, 1]) - 0.5) < 1e-3
+
+
+def test_studio_export_range_and_errors(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Range"}).json()["id"]
+
+        # Empty project cannot be exported
+        assert client.post(f"/api/projects/{pid}/export", json={}).status_code == 400
+
+        tid = client.post(f"/api/projects/{pid}/tracks", json={}).json()["id"]
+        _write_asset(out_dir, pid, "r.wav", np.full((96000, 2), 0.5, dtype=np.float32))
+        client.post(
+            f"/api/projects/{pid}/tracks/{tid}/clips",
+            json={"source": f"outputs/project_assets/{pid}/r.wav", "duration_sec": 2.0},
+        )
+
+        res = client.post(
+            f"/api/projects/{pid}/export",
+            json={"start_sec": 0.5, "end_sec": 1.5},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert abs(body["duration"] - 1.0) < 1e-6
+        data, sr = sf.read(str(out_dir / body["filename"]), always_2d=True)
+        assert sr == 48000
+        assert data.shape == (48000, 2)
+        assert abs(float(data.mean()) - 0.5) < 1e-3
+
+        # The requested range is intersected with the project timeline.
+        clamped = client.post(
+            f"/api/projects/{pid}/export",
+            json={"start_sec": 0.5, "end_sec": 100.0},
+        )
+        assert clamped.status_code == 200, clamped.text
+        assert abs(clamped.json()["duration"] - 1.5) < 1e-6
+        clamped_data, _ = sf.read(str(out_dir / clamped.json()["filename"]), always_2d=True)
+        assert clamped_data.shape == (72000, 2)
+
+        # Invalid ranges
+        assert client.post(f"/api/projects/{pid}/export", json={"start_sec": 2.0, "end_sec": 1.0}).status_code == 400
+        assert client.post(f"/api/projects/{pid}/export", json={"start_sec": -1.0}).status_code == 400
+        assert client.post(f"/api/projects/{pid}/export", json={"end_sec": 0.0}).status_code == 400
+        assert client.post(f"/api/projects/{pid}/export", json={"start_sec": 5.0}).status_code == 400
+
+        # Requested span is capped to bound mixdown memory.
+        assert client.post(
+            f"/api/projects/{pid}/export", json={"start_sec": 0.0, "end_sec": 1800.5}
+        ).status_code == 400
+
+        # The body is optional and behaves like {}.
+        no_body = client.post(f"/api/projects/{pid}/export")
+        assert no_body.status_code == 200, no_body.text
+        assert abs(no_body.json()["duration"] - 2.0) < 1e-6
+
+
+def test_studio_clip_source_traversal_rejected(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={}).json()["id"]
+
+        # Outside both OUTPUT_DIR and UPLOAD_DIR.
+        outside = tmp_path / "outside.wav"
+        sf.write(str(outside), np.zeros((1000, 2), dtype=np.float32), 48000)
+
+        for source in (
+            "../outside.wav",
+            "outputs/../outside.wav",
+            str(outside),
+            "../../outside.wav",
+        ):
+            res = client.post(
+                f"/api/projects/{pid}/tracks/{tid}/clips",
+                json={"source": source, "duration_sec": 0.1},
+            )
+            assert res.status_code == 400, (source, res.text)
+
+        # Another project's assets are isolated even though they live under outputs/.
+        other = client.post("/api/projects", json={"name": "Other"}).json()["id"]
+        other_asset = out_dir / "project_assets" / other / "theirs.wav"
+        _write_asset(out_dir, other, "theirs.wav", np.zeros((1000, 2), dtype=np.float32))
+        for source in (
+            f"outputs/project_assets/{other}/theirs.wav",
+            str(other_asset),
+        ):
+            res = client.post(
+                f"/api/projects/{pid}/tracks/{tid}/clips",
+                json={"source": source, "duration_sec": 0.1},
+            )
+            assert res.status_code == 400, (source, res.text)
+
+        # Nothing escaped into the project.
+        assert not (out_dir / "project_assets" / pid).exists()
+
+
+def test_studio_delete_project_removes_assets(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    src = out_dir / "to_import.wav"
+    sf.write(str(src), np.zeros((24000, 2), dtype=np.float32), 48000)
+    with TestClient(app) as client:
+        library = next(t for t in client.get("/api/tracks").json() if t["filename"] == src.name)
+        pid = client.post("/api/projects", json={"name": "Delete Me"}).json()["id"]
+        client.post(f"/api/projects/{pid}/import-track", json={"track_id": library["id"]})
+
+        assets = out_dir / "project_assets" / pid
+        assert assets.is_dir()
+        assert any(assets.iterdir())
+
+        res = client.delete(f"/api/projects/{pid}")
+        assert res.status_code == 200
+        assert res.json() == {"deleted": True, "id": pid}
+        assert not assets.exists()
+        assert client.get(f"/api/projects/{pid}").status_code == 404
+        assert client.delete(f"/api/projects/{pid}").status_code == 404
+
+
+def test_studio_uploaded_audio_becomes_clip(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        wav = tmp_path / "upload_me.wav"
+        sf.write(str(wav), np.full((24000, 2), 0.6, dtype=np.float32), 48000, subtype="FLOAT")
+        up = client.post(
+            "/api/upload-audio",
+            files={"file": ("upload_me.wav", wav.read_bytes(), "audio/wav")},
+        )
+        assert up.status_code == 200, up.text
+        uploaded = up.json()
+        uploaded_path = Path(uploaded["path"])
+        assert uploaded_path.is_file()
+        assert uploaded_path.resolve().is_relative_to((tmp_path / "uploads").resolve())
+
+        pid = client.post("/api/projects", json={"name": "Upload"}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={}).json()["id"]
+
+        res = client.post(
+            f"/api/projects/{pid}/tracks/{tid}/clips",
+            json={"source": uploaded["path"]},
+        )
+        assert res.status_code == 200, res.text
+        clip = res.json()
+        assert clip["source"].startswith(f"outputs/project_assets/{pid}/")
+        asset = out_dir / "project_assets" / pid / Path(clip["source"]).name
+        assert asset.is_file()
+        assert abs(clip["duration_sec"] - 0.5) < 1e-6
+
+        mix = client.post(f"/api/projects/{pid}/export", json={})
+        assert mix.status_code == 200, mix.text
+        data, sr = sf.read(str(out_dir / mix.json()["filename"]), always_2d=True)
+        assert sr == 48000
+        assert abs(float(data[1000, 0]) - 0.6) < 1e-3
+
+        # A file sitting in the outputs root is importable too.
+        loose = out_dir / "loose.wav"
+        sf.write(str(loose), np.full((4800, 2), 0.2, dtype=np.float32), 48000, subtype="FLOAT")
+        res2 = client.post(
+            f"/api/projects/{pid}/tracks/{tid}/clips",
+            json={"source": str(loose), "start_sec": 1.0},
+        )
+        assert res2.status_code == 200, res2.text
+        assert res2.json()["source"].startswith(f"outputs/project_assets/{pid}/")
+
+
+def test_studio_rejects_non_finite_and_oversized_numbers(tmp_path: Path):
+    import json
+
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={}).json()["id"]
+        source = _write_asset(out_dir, pid, "x.wav", np.zeros((1000, 2), dtype=np.float32))
+
+        def raw(method: str, url: str, payload: dict):
+            return client.request(
+                method,
+                url,
+                content=json.dumps(payload, allow_nan=True),
+                headers={"Content-Type": "application/json"},
+            )
+
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            cases = (
+                ("post", "/api/projects", {"bpm": bad}),
+                ("patch", f"/api/projects/{pid}", {"master_gain": bad}),
+                ("patch", f"/api/projects/{pid}/tracks/{tid}", {"volume": bad}),
+                ("patch", f"/api/projects/{pid}/tracks/{tid}", {"pan": bad}),
+                ("post", f"/api/projects/{pid}/tracks/{tid}/clips",
+                 {"source": source, "start_sec": bad, "duration_sec": 0.1}),
+                ("post", f"/api/projects/{pid}/tracks/{tid}/clips",
+                 {"source": source, "duration_sec": bad}),
+                ("post", f"/api/projects/{pid}/tracks/{tid}/clips",
+                 {"source": source, "duration_sec": 0.1, "gain": bad}),
+                ("post", f"/api/projects/{pid}/tracks/{tid}/clips",
+                 {"source": source, "duration_sec": 0.1, "fade_in": bad}),
+                ("post", f"/api/projects/{pid}/export", {"start_sec": bad}),
+                ("post", f"/api/projects/{pid}/export", {"end_sec": bad}),
+            )
+            for method, url, payload in cases:
+                res = raw(method, url, payload)
+                assert res.status_code in (400, 422), (bad, url, res.status_code, res.text)
+
+        # Oversized timeline values are rejected before any big allocation.
+        assert raw("post", f"/api/projects/{pid}/tracks/{tid}/clips",
+                   {"source": source, "start_sec": 3600.5, "duration_sec": 0.1}).status_code == 400
+        assert raw("post", f"/api/projects/{pid}/tracks/{tid}/clips",
+                   {"source": source, "offset_sec": 3600.5, "duration_sec": 0.1}).status_code == 400
+        assert raw("post", f"/api/projects/{pid}/tracks/{tid}/clips",
+                   {"source": source, "duration_sec": 1800.5}).status_code == 400
+        assert raw("post", f"/api/projects/{pid}/export", {"end_sec": 3600.5}).status_code == 400
+        assert raw("post", f"/api/projects/{pid}/export", {"start_sec": -3600.0}).status_code == 400
+
+
+def test_studio_track_columns_migration(tmp_path: Path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE project_tracks (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT DEFAULT 'audio',
+            color TEXT DEFAULT '',
+            volume REAL DEFAULT 1.0,
+            pan REAL DEFAULT 0.0,
+            muted INTEGER DEFAULT 0,
+            soloed INTEGER DEFAULT 0,
+            position INTEGER DEFAULT 0,
+            created_at REAL NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir()
+    db.init_db(db_path=db_path, outputs_dir=out_dir)
+    # Idempotent: a second init must not fail on existing columns.
+    db.init_db(db_path=db_path, outputs_dir=out_dir)
+
+    with db.get_conn(db_path) as migrated:
+        columns = {row["name"] for row in migrated.execute("PRAGMA table_info(project_tracks)")}
+    assert {"effects_json", "notes_json", "synth_json"} <= columns
+
+
+def test_studio_track_midi_effects_roundtrip_and_validation(tmp_path: Path):
+    import json
+
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "MIDI"}).json()["id"]
+        tid = client.post(
+            f"/api/projects/{pid}/tracks", json={"name": "Keys", "kind": "midi"}
+        ).json()["id"]
+
+        # New tracks expose parsed defaults.
+        track = client.get(f"/api/projects/{pid}").json()["tracks"][0]
+        assert track["effects"] == []
+        assert track["notes"] == []
+        assert track["synth"] == {}
+
+        effects = [
+            {"id": "fx-1", "type": "reverb", "enabled": True, "params": {"mix": 0.4, "decay": 1.5}},
+            {"id": "fx-2", "type": "delay", "enabled": False, "params": {"time": 0.25}},
+        ]
+        notes = [
+            {"id": "n-1", "midi": 60, "start": 0.0, "duration": 0.5, "velocity": 0.8},
+            {"id": "n-2", "midi": 64, "start": 0.25, "duration": 0.5, "velocity": 0.6},
+        ]
+        synth = {"waveform": "triangle", "attack": 0.01, "sustain": 0.6, "preset": "keys"}
+        res = client.patch(
+            f"/api/projects/{pid}/tracks/{tid}",
+            json={"effects": effects, "notes": notes, "synth": synth},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["effects"] == effects
+        assert body["notes"] == notes
+        assert body["synth"] == synth
+
+        detail = client.get(f"/api/projects/{pid}").json()
+        track = detail["tracks"][0]
+        assert track["effects"] == effects
+        assert track["notes"] == notes
+        assert track["synth"] == synth
+        assert abs(detail["duration"] - 0.75) < 1e-6  # second note ends at 0.75s
+
+        def raw(payload: dict):
+            return client.request(
+                "patch",
+                f"/api/projects/{pid}/tracks/{tid}",
+                content=json.dumps(payload, allow_nan=True),
+                headers={"Content-Type": "application/json"},
+            )
+
+        good_note = {"id": "n", "midi": 60, "start": 0.0, "duration": 1.0, "velocity": 0.5}
+        bad_notes = [
+            [{**good_note, "midi": 128}],
+            [{**good_note, "midi": -1}],
+            [{**good_note, "start": -1}],
+            [{**good_note, "start": 3601}],
+            [{**good_note, "duration": 0}],
+            [{**good_note, "duration": 1801}],
+            [{**good_note, "velocity": 1.5}],
+            [{**good_note, "id": ""}],
+            [{**good_note, "start": float("nan")}],
+            [{**good_note, "velocity": float("inf")}],
+            [good_note] * 2001,
+        ]
+        for bad in bad_notes:
+            assert raw({"notes": bad}).status_code == 400, bad[:1]
+
+        good_effect = {"id": "e", "type": "eq", "enabled": True, "params": {"low": 0.5}}
+        bad_effects = [
+            [{**good_effect, "enabled": "yes"}],
+            [{**good_effect, "id": ""}],
+            [{**good_effect, "type": ""}],
+            [{**good_effect, "params": []}],
+            [{**good_effect, "params": {"low": "loud"}}],
+            [{**good_effect, "params": {"low": float("nan")}}],
+            [good_effect] * 17,
+        ]
+        for bad in bad_effects:
+            assert raw({"effects": bad}).status_code == 400, bad[:1]
+
+        bad_synths = [
+            {"waveform": ["sine"]},
+            {"waveform": "noise"},
+            {"attack": True},
+            {"attack": float("nan")},
+            {"attack": -1},
+            {"release": 11},
+            {"sustain": 2},
+            {"gain": 1e9},
+            {"k" * 200: 1},
+            {"preset": "x" * 300},
+            {f"k{i}": i for i in range(40)},
+        ]
+        for bad in bad_synths:
+            assert raw({"synth": bad}).status_code == 400, bad
+
+
+def test_studio_midi_export_renders_notes(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Synth"}).json()["id"]
+        tid = client.post(
+            f"/api/projects/{pid}/tracks", json={"name": "Lead", "kind": "midi"}
+        ).json()["id"]
+        note = {"id": "n1", "midi": 69, "start": 0.5, "duration": 0.5, "velocity": 1.0}
+        synth = {
+            "waveform": "sine",
+            "attack": 0.01,
+            "decay": 0.05,
+            "sustain": 0.8,
+            "release": 0.1,
+            "gain": 0.5,
+        }
+        res = client.patch(f"/api/projects/{pid}/tracks/{tid}", json={"notes": [note], "synth": synth})
+        assert res.status_code == 200, res.text
+
+        export = client.post(f"/api/projects/{pid}/export", json={})
+        assert export.status_code == 200, export.text
+        assert abs(export.json()["duration"] - 1.0) < 1e-6
+        data, sr = sf.read(str(out_dir / export.json()["filename"]), always_2d=True)
+        assert sr == 48000
+        assert data.shape == (48000, 2)
+
+        # Silent before the note, audible while it plays.
+        assert float(np.max(np.abs(data[: int(0.49 * 48000)]))) < 1e-3
+        window = data[int(0.6 * 48000): int(0.9 * 48000), 0]
+        assert float(np.max(np.abs(window))) > 0.1
+
+        # Dominant frequency is the A4 pitch (440 Hz).
+        spectrum = np.abs(np.fft.rfft(window * np.hanning(window.shape[0])))
+        freqs = np.fft.rfftfreq(window.shape[0], 1 / 48000)
+        peak = float(freqs[int(np.argmax(spectrum))])
+        assert abs(peak - 440.0) < 5.0
+
+        # Muting the MIDI track silences the export.
+        client.patch(f"/api/projects/{pid}/tracks/{tid}", json={"muted": True})
+        muted = client.post(f"/api/projects/{pid}/export", json={}).json()
+        muted_data, _ = sf.read(str(out_dir / muted["filename"]), always_2d=True)
+        assert float(np.max(np.abs(muted_data))) < 1e-3
+
+        # An empty MIDI track that is soloed yields silence, not a crash.
+        client.patch(f"/api/projects/{pid}/tracks/{tid}", json={"muted": False})
+        empty_id = client.post(
+            f"/api/projects/{pid}/tracks", json={"name": "Empty", "kind": "midi"}
+        ).json()["id"]
+        client.patch(f"/api/projects/{pid}/tracks/{empty_id}", json={"soloed": True})
+        empty = client.post(f"/api/projects/{pid}/export", json={}).json()
+        empty_data, _ = sf.read(str(out_dir / empty["filename"]), always_2d=True)
+        assert empty_data.shape[0] == 48000
+        assert float(np.max(np.abs(empty_data))) < 1e-3
+
+
+def test_studio_clips_rejected_on_midi_tracks(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Kinds"}).json()["id"]
+        midi_id = client.post(
+            f"/api/projects/{pid}/tracks", json={"name": "MIDI", "kind": "midi"}
+        ).json()["id"]
+        audio_id = client.post(
+            f"/api/projects/{pid}/tracks", json={"name": "Audio", "kind": "audio"}
+        ).json()["id"]
+        source = _write_asset(out_dir, pid, "k.wav", np.zeros((1000, 2), dtype=np.float32))
+
+        # POST a clip directly onto a MIDI track.
+        res = client.post(
+            f"/api/projects/{pid}/tracks/{midi_id}/clips",
+            json={"source": source, "duration_sec": 0.1},
+        )
+        assert res.status_code == 400
+
+        # PATCH an existing audio clip onto a MIDI track.
+        clip = client.post(
+            f"/api/projects/{pid}/tracks/{audio_id}/clips",
+            json={"source": source, "duration_sec": 0.1},
+        ).json()
+        moved = client.patch(f"/api/projects/{pid}/clips/{clip['id']}", json={"track_id": midi_id})
+        assert moved.status_code == 400
+
+        detail = client.get(f"/api/projects/{pid}").json()
+        by_name = {track["name"]: track for track in detail["tracks"]}
+        assert by_name["MIDI"]["clips"] == []
+        assert len(by_name["Audio"]["clips"]) == 1
+
+
+def test_studio_split_stems_endpoint(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Split Me"}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={"name": "Full Mix"}).json()["id"]
+
+        # No clip yet.
+        assert client.post(f"/api/projects/{pid}/tracks/{tid}/split-stems", json={}).status_code == 400
+
+        source = _write_asset(out_dir, pid, "mix.wav", np.full((24000, 2), 0.2, dtype=np.float32))
+        clip = client.post(
+            f"/api/projects/{pid}/tracks/{tid}/clips",
+            json={"source": source, "duration_sec": 0.5},
+        ).json()
+        asset_path = (out_dir / "project_assets" / pid / Path(clip["source"]).name).resolve()
+
+        res = client.post(
+            f"/api/projects/{pid}/tracks/{tid}/split-stems",
+            json={"stems": ["vocals", "drums"], "seed": 7},
+        )
+        assert res.status_code == 202, res.text
+        body = res.json()
+        assert body["stems"] == ["vocals", "drums"]
+        assert len(body["jobs"]) == 2
+        by_stem = {job["payload"]["track_name"]: job for job in body["jobs"]}
+        assert set(by_stem) == {"vocals", "drums"}
+        for stem, job in by_stem.items():
+            payload = job["payload"]
+            assert payload["ace_route"] == "extract"
+            assert payload["ace_variant"] == "base_q8_0"
+            assert payload["source_audio"] == str(asset_path)
+            assert payload["seed"] == 7
+            assert payload["engine_model"] == "ace_step"
+            assert payload["steps"] == 8
+            assert payload["guidance"] == 7.0
+            assert payload["auto_guidance"] is True
+            assert payload["mem_saver"] is True
+            assert payload["title"] == f"Split Me · Full Mix · {stem}"
+
+        default_res = client.post(f"/api/projects/{pid}/tracks/{tid}/split-stems", json={})
+        assert default_res.status_code == 202
+        assert default_res.json()["stems"] == ["vocals", "drums", "bass"]
+
+        assert client.post(
+            f"/api/projects/{pid}/tracks/{tid}/split-stems", json={"stems": ["kazoo"]}
+        ).status_code == 400
+
+        # Let the background extract jobs settle before the app shuts down.
+        job_ids = {j["id"] for j in body["jobs"]} | {j["id"] for j in default_res.json()["jobs"]}
+        for _ in range(200):
+            current = {j["id"]: j for j in client.get("/api/jobs").json()}
+            if all(
+                current.get(jid, {}).get("status") in ("completed", "failed", "cancelled")
+                for jid in job_ids
+            ):
+                break
+            time.sleep(0.05)
+
+
 
 

@@ -8,16 +8,17 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend import db
-from backend.config import DB_PATH, FRONTEND_DIST_DIR, OUTPUT_DIR
+from backend.config import DB_PATH, FRONTEND_DIST_DIR, OUTPUT_DIR, UPLOAD_DIR
 from backend.engine import AudioCppEngine
 from backend.jobs import JobManager
-from backend.routes import jobs, media, models, presets, system, tracks, training
+from backend.routes import jobs, media, models, presets, studio, system, tracks, training
 
 
 def create_app(
     db_path: Path = DB_PATH,
     outputs_dir: Path = OUTPUT_DIR,
     frontend_dist_dir: Path = FRONTEND_DIST_DIR,
+    uploads_dir: Path = UPLOAD_DIR,
     start_engine: bool = True,
     engine_instance: Optional[AudioCppEngine] = None,
 ) -> FastAPI:
@@ -54,6 +55,7 @@ def create_app(
     app_inst = FastAPI(title="DK Music Studio · audio.cpp v0.9.6", lifespan=lifespan)
     app_inst.state.db_path = db_path
     app_inst.state.outputs_dir = outputs_dir
+    app_inst.state.uploads_dir = uploads_dir
     app_inst.state.engine = engine
     app_inst.state.jobs = jobs_mgr
 
@@ -61,6 +63,7 @@ def create_app(
     app_inst.include_router(system.router)
     app_inst.include_router(jobs.router)
     app_inst.include_router(tracks.router)
+    app_inst.include_router(studio.router)
     app_inst.include_router(presets.router)
     app_inst.include_router(models.router)
     app_inst.include_router(media.router)

@@ -10,6 +10,8 @@ const LEGACY_KEYS = [
 
 export type InspectorTab = "params" | "telemetry" | "models" | "training";
 
+export type WorkspaceMode = "compose" | "studio";
+
 export const DEFAULT_COMPOSER: ComposerState = {
   engine_model: "ace_step",
   title: "",
@@ -61,6 +63,8 @@ export interface PersistedUI {
   leftRailOpen: boolean;
   rightDrawerOpen: boolean;
   inspectorTab: InspectorTab;
+  workspace: WorkspaceMode;
+  projectId: string | null;
 }
 
 const DEFAULT_UI: PersistedUI = {
@@ -71,6 +75,8 @@ const DEFAULT_UI: PersistedUI = {
   leftRailOpen: true,
   rightDrawerOpen: true,
   inspectorTab: "params",
+  workspace: "compose",
+  projectId: null,
 };
 
 export function loadPersistedUI(): PersistedUI {
@@ -89,6 +95,8 @@ export function loadPersistedUI(): PersistedUI {
         leftRailOpen: parsed.leftRailOpen ?? true,
         rightDrawerOpen: parsed.rightDrawerOpen ?? true,
         inspectorTab: parsed.inspectorTab ?? "params",
+        workspace: parsed.workspace === "studio" ? "studio" : "compose",
+        projectId: typeof parsed.projectId === "string" ? parsed.projectId : null,
       };
     }
 

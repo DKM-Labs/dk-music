@@ -5,6 +5,7 @@ import { CenterStage } from "./components/CenterStage";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { TopTransportBar } from "./components/TopTransportBar";
 import { TrackRail } from "./components/TrackRail";
+import { StudioWorkspace } from "./components/studio/StudioWorkspace";
 import { useStudioEvents } from "./hooks/useStudioEvents";
 import {
   clearPersistedUI,
@@ -175,6 +176,12 @@ export function App() {
     else el.pause();
   }, [activeTrack]);
 
+  useEffect(() => {
+    if (persisted.workspace === "studio") {
+      audioRef.current?.pause();
+    }
+  }, [persisted.workspace]);
+
   const activeQueueCount = jobs.filter(
     (j) => j.status === "queued" || j.status === "running",
   ).length;
@@ -203,6 +210,8 @@ export function App() {
         activeQueueCount={activeQueueCount}
         leftRailOpen={persisted.leftRailOpen}
         rightDrawerOpen={persisted.rightDrawerOpen}
+        workspace={persisted.workspace}
+        onWorkspaceChange={(workspace) => setPersisted((p) => ({ ...p, workspace }))}
         onToggleLeftRail={() =>
           setPersisted((p) => ({ ...p, leftRailOpen: !p.leftRailOpen }))
         }
@@ -223,7 +232,12 @@ export function App() {
         }
       />
 
-      {!status?.ready ? (
+      {persisted.workspace === "studio" ? (
+        <StudioWorkspace
+          projectId={persisted.projectId}
+          onProjectIdChange={(projectId) => setPersisted((p) => ({ ...p, projectId }))}
+        />
+      ) : !status?.ready ? (
         <div className="flex-1 flex items-center justify-center p-6">
           <div className="kiln-well max-w-md w-full p-8 text-center">
             <h1 className="kiln-display text-2xl mb-2">Warming up audio.cpp</h1>

@@ -34,6 +34,18 @@ def get_conn(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _ensure_columns(
+    conn: sqlite3.Connection,
+    table: str,
+    columns: dict[str, str],
+) -> None:
+    """Add missing columns to an existing table (idempotent SQLite migration)."""
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for name, ddl in columns.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+
 def _infer_title(filename: str) -> str:
     stem = Path(filename).stem
     parts = stem.split("_")
@@ -97,7 +109,58 @@ def init_db(db_path: Path = DB_PATH, outputs_dir: Path = OUTPUT_DIR) -> None:
                 is_builtin INTEGER DEFAULT 0,
                 created_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                bpm REAL DEFAULT 120,
+                sample_rate INTEGER DEFAULT 48000,
+                master_gain REAL DEFAULT 1.0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS project_tracks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                kind TEXT DEFAULT 'audio',
+                color TEXT DEFAULT '',
+                volume REAL DEFAULT 1.0,
+                pan REAL DEFAULT 0.0,
+                muted INTEGER DEFAULT 0,
+                soloed INTEGER DEFAULT 0,
+                position INTEGER DEFAULT 0,
+                effects_json TEXT DEFAULT '[]',
+                notes_json TEXT DEFAULT '[]',
+                synth_json TEXT DEFAULT '{}',
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS project_clips (
+                id TEXT PRIMARY KEY,
+                track_id TEXT NOT NULL REFERENCES project_tracks(id) ON DELETE CASCADE,
+                source TEXT NOT NULL,
+                start_sec REAL NOT NULL DEFAULT 0,
+                offset_sec REAL NOT NULL DEFAULT 0,
+                duration_sec REAL NOT NULL,
+                gain REAL DEFAULT 1.0,
+                fade_in REAL DEFAULT 0,
+                fade_out REAL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
             """
+        )
+
+        # Idempotent migrations for databases created before newer columns existed.
+        _ensure_columns(
+            conn,
+            "project_tracks",
+            {
+                "effects_json": "TEXT DEFAULT '[]'",
+                "notes_json": "TEXT DEFAULT '[]'",
+                "synth_json": "TEXT DEFAULT '{}'",
+            },
         )
 
         # Recover any jobs interrupted by an unclean shutdown
@@ -458,3 +521,389 @@ def delete_preset(preset_id: str, db_path: Path = DB_PATH) -> bool:
             "DELETE FROM presets WHERE id = ? AND is_builtin = 0", (preset_id,)
         )
         return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# DK Studio projects (tracks + clips)
+# ---------------------------------------------------------------------------
+
+def _row_to_project(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["bpm"] = float(d["bpm"]) if d.get("bpm") is not None else 120.0
+    d["sample_rate"] = int(d["sample_rate"]) if d.get("sample_rate") is not None else 48000
+    d["master_gain"] = float(d["master_gain"]) if d.get("master_gain") is not None else 1.0
+    return d
+
+
+def _json_or(raw: Any, fallback: Any) -> Any:
+    try:
+        value = json.loads(raw) if raw else fallback
+    except (TypeError, ValueError):
+        return fallback
+    return value if isinstance(value, type(fallback)) else fallback
+
+
+def _row_to_project_track(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["volume"] = float(d["volume"]) if d.get("volume") is not None else 1.0
+    d["pan"] = float(d["pan"]) if d.get("pan") is not None else 0.0
+    d["muted"] = bool(d.get("muted"))
+    d["soloed"] = bool(d.get("soloed"))
+    d["position"] = int(d.get("position") or 0)
+    d["effects"] = _json_or(d.pop("effects_json", None), [])
+    d["notes"] = _json_or(d.pop("notes_json", None), [])
+    d["synth"] = _json_or(d.pop("synth_json", None), {})
+    return d
+
+
+def _row_to_project_clip(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    defaults = {
+        "start_sec": 0.0,
+        "offset_sec": 0.0,
+        "duration_sec": 0.0,
+        "gain": 1.0,
+        "fade_in": 0.0,
+        "fade_out": 0.0,
+    }
+    for key, default in defaults.items():
+        d[key] = float(d[key]) if d.get(key) is not None else default
+    return d
+
+
+def _notes_end(notes: Any) -> float:
+    end = 0.0
+    if not isinstance(notes, list):
+        return end
+    for note in notes:
+        if not isinstance(note, dict):
+            continue
+        try:
+            start = float(note.get("start", 0.0))
+            duration = float(note.get("duration", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if start + duration > end:
+            end = start + duration
+    return end
+
+
+def project_duration(tracks: list[dict[str, Any]]) -> float:
+    end = 0.0
+    for track in tracks:
+        for clip in track.get("clips") or []:
+            end = max(end, float(clip["start_sec"]) + float(clip["duration_sec"]))
+        if str(track.get("kind") or "audio") == "midi":
+            end = max(end, _notes_end(track.get("notes")))
+    return round(end, 6)
+
+
+def _touch_project(conn: sqlite3.Connection, project_id: str, now: Optional[float] = None) -> None:
+    conn.execute(
+        "UPDATE projects SET updated_at = ? WHERE id = ?",
+        (now if now is not None else time.time(), project_id),
+    )
+
+
+def get_project(project_id: str, db_path: Path = DB_PATH) -> Optional[dict[str, Any]]:
+    with get_conn(db_path) as conn:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not row:
+            return None
+        track_rows = conn.execute(
+            "SELECT * FROM project_tracks WHERE project_id = ? ORDER BY position ASC, created_at ASC",
+            (project_id,),
+        ).fetchall()
+        tracks = []
+        for track_row in track_rows:
+            clip_rows = conn.execute(
+                "SELECT * FROM project_clips WHERE track_id = ? ORDER BY start_sec ASC, created_at ASC",
+                (track_row["id"],),
+            ).fetchall()
+            track = _row_to_project_track(track_row)
+            track["clips"] = [_row_to_project_clip(c) for c in clip_rows]
+            tracks.append(track)
+    project = _row_to_project(row)
+    project["tracks"] = tracks
+    project["duration"] = project_duration(tracks)
+    return project
+
+
+def list_projects(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
+    with get_conn(db_path) as conn:
+        rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+        summaries = []
+        for row in rows:
+            stats = conn.execute(
+                """
+                SELECT COUNT(DISTINCT t.id) AS track_count,
+                       COUNT(c.id) AS clip_count,
+                       COALESCE(MAX(c.start_sec + c.duration_sec), 0) AS duration
+                  FROM project_tracks t
+                  LEFT JOIN project_clips c ON c.track_id = t.id
+                 WHERE t.project_id = ?
+                """,
+                (row["id"],),
+            ).fetchone()
+            note_end = 0.0
+            for track_row in conn.execute(
+                "SELECT notes_json FROM project_tracks WHERE project_id = ? AND kind = 'midi'",
+                (row["id"],),
+            ).fetchall():
+                note_end = max(note_end, _notes_end(_json_or(track_row["notes_json"], [])))
+            summaries.append(
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "bpm": float(row["bpm"]) if row["bpm"] is not None else 120.0,
+                    "track_count": int(stats["track_count"] or 0),
+                    "clip_count": int(stats["clip_count"] or 0),
+                    "duration": round(max(float(stats["duration"] or 0.0), note_end), 6),
+                    "updated_at": row["updated_at"],
+                }
+            )
+    return summaries
+
+
+def insert_project(
+    name: str = "Untitled Project",
+    bpm: float = 120.0,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    project_id = str(uuid.uuid4())
+    now = time.time()
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO projects (id, name, bpm, sample_rate, master_gain, created_at, updated_at)
+            VALUES (?, ?, ?, 48000, 1.0, ?, ?)
+            """,
+            (project_id, name, float(bpm), now, now),
+        )
+    created = get_project(project_id, db_path)
+    assert created is not None
+    return created
+
+
+def update_project(
+    project_id: str,
+    updates: dict[str, Any],
+    db_path: Path = DB_PATH,
+) -> Optional[dict[str, Any]]:
+    allowed = {"name", "bpm", "master_gain"}
+    sets = []
+    args: list[Any] = []
+    for key, value in updates.items():
+        if key not in allowed:
+            continue
+        sets.append(f"{key} = ?")
+        args.append(value)
+    if sets:
+        sets.append("updated_at = ?")
+        args.extend([time.time(), project_id])
+        with get_conn(db_path) as conn:
+            conn.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id = ?", args)
+    return get_project(project_id, db_path)
+
+
+def delete_project(project_id: str, db_path: Path = DB_PATH) -> Optional[dict[str, Any]]:
+    project = get_project(project_id, db_path)
+    if not project:
+        return None
+    with get_conn(db_path) as conn:
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+    return project
+
+
+def get_project_track(
+    project_id: str,
+    track_id: str,
+    db_path: Path = DB_PATH,
+) -> Optional[dict[str, Any]]:
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM project_tracks WHERE id = ? AND project_id = ?",
+            (track_id, project_id),
+        ).fetchone()
+        if not row:
+            return None
+        clip_rows = conn.execute(
+            "SELECT * FROM project_clips WHERE track_id = ? ORDER BY start_sec ASC, created_at ASC",
+            (track_id,),
+        ).fetchall()
+    track = _row_to_project_track(row)
+    track["clips"] = [_row_to_project_clip(c) for c in clip_rows]
+    return track
+
+
+def insert_project_track(
+    project_id: str,
+    name: str,
+    kind: str = "audio",
+    color: str = "",
+    db_path: Path = DB_PATH,
+) -> Optional[dict[str, Any]]:
+    track_id = str(uuid.uuid4())
+    now = time.time()
+    with get_conn(db_path) as conn:
+        exists = conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not exists:
+            return None
+        pos_row = conn.execute(
+            "SELECT COALESCE(MAX(position), -1) + 1 AS pos FROM project_tracks WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        conn.execute(
+            """
+            INSERT INTO project_tracks (
+                id, project_id, name, kind, color, volume, pan, muted, soloed, position, created_at
+            ) VALUES (?, ?, ?, ?, ?, 1.0, 0.0, 0, 0, ?, ?)
+            """,
+            (track_id, project_id, name, kind, color, int(pos_row["pos"]), now),
+        )
+        _touch_project(conn, project_id, now)
+    return get_project_track(project_id, track_id, db_path)
+
+
+def update_project_track(
+    project_id: str,
+    track_id: str,
+    updates: dict[str, Any],
+    db_path: Path = DB_PATH,
+) -> Optional[dict[str, Any]]:
+    allowed = {"name", "volume", "pan", "muted", "soloed", "position"}
+    json_fields = {"effects": "effects_json", "notes": "notes_json", "synth": "synth_json"}
+    sets = []
+    args: list[Any] = []
+    for key, value in updates.items():
+        if key in json_fields:
+            sets.append(f"{json_fields[key]} = ?")
+            args.append(json.dumps(value))
+            continue
+        if key not in allowed:
+            continue
+        if key in ("muted", "soloed"):
+            value = 1 if value else 0
+        sets.append(f"{key} = ?")
+        args.append(value)
+    if sets:
+        args.extend([track_id, project_id])
+        with get_conn(db_path) as conn:
+            conn.execute(
+                f"UPDATE project_tracks SET {', '.join(sets)} WHERE id = ? AND project_id = ?",
+                args,
+            )
+            _touch_project(conn, project_id)
+    return get_project_track(project_id, track_id, db_path)
+
+
+def delete_project_track(project_id: str, track_id: str, db_path: Path = DB_PATH) -> bool:
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            "DELETE FROM project_tracks WHERE id = ? AND project_id = ?",
+            (track_id, project_id),
+        )
+        if cur.rowcount:
+            _touch_project(conn, project_id)
+        return cur.rowcount > 0
+
+
+def get_project_clip(
+    project_id: str,
+    clip_id: str,
+    db_path: Path = DB_PATH,
+) -> Optional[dict[str, Any]]:
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT c.* FROM project_clips c
+              JOIN project_tracks t ON t.id = c.track_id
+             WHERE c.id = ? AND t.project_id = ?
+            """,
+            (clip_id, project_id),
+        ).fetchone()
+    return _row_to_project_clip(row) if row else None
+
+
+def insert_project_clip(
+    project_id: str,
+    track_id: str,
+    source: str,
+    start_sec: float,
+    offset_sec: float,
+    duration_sec: float,
+    gain: float = 1.0,
+    fade_in: float = 0.0,
+    fade_out: float = 0.0,
+    db_path: Path = DB_PATH,
+) -> Optional[dict[str, Any]]:
+    clip_id = str(uuid.uuid4())
+    now = time.time()
+    with get_conn(db_path) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM project_tracks WHERE id = ? AND project_id = ?",
+            (track_id, project_id),
+        ).fetchone()
+        if not exists:
+            return None
+        conn.execute(
+            """
+            INSERT INTO project_clips (
+                id, track_id, source, start_sec, offset_sec, duration_sec,
+                gain, fade_in, fade_out, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                clip_id,
+                track_id,
+                source,
+                float(start_sec),
+                float(offset_sec),
+                float(duration_sec),
+                float(gain),
+                float(fade_in),
+                float(fade_out),
+                now,
+            ),
+        )
+        _touch_project(conn, project_id, now)
+    return get_project_clip(project_id, clip_id, db_path)
+
+
+def update_project_clip(
+    project_id: str,
+    clip_id: str,
+    updates: dict[str, Any],
+    db_path: Path = DB_PATH,
+) -> Optional[dict[str, Any]]:
+    allowed = {"track_id", "start_sec", "offset_sec", "duration_sec", "gain", "fade_in", "fade_out"}
+    sets = []
+    args: list[Any] = []
+    for key, value in updates.items():
+        if key not in allowed:
+            continue
+        sets.append(f"{key} = ?")
+        args.append(value)
+    if sets:
+        args.append(clip_id)
+        with get_conn(db_path) as conn:
+            conn.execute(f"UPDATE project_clips SET {', '.join(sets)} WHERE id = ?", args)
+            _touch_project(conn, project_id)
+    return get_project_clip(project_id, clip_id, db_path)
+
+
+def delete_project_clip(project_id: str, clip_id: str, db_path: Path = DB_PATH) -> bool:
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT c.id FROM project_clips c
+              JOIN project_tracks t ON t.id = c.track_id
+             WHERE c.id = ? AND t.project_id = ?
+            """,
+            (clip_id, project_id),
+        ).fetchone()
+        if not row:
+            return False
+        conn.execute("DELETE FROM project_clips WHERE id = ?", (clip_id,))
+        _touch_project(conn, project_id)
+        return True
