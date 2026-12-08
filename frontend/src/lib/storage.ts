@@ -8,7 +8,7 @@ const LEGACY_KEYS = [
   "yue2_studio_settings_v1",
 ];
 
-export type InspectorTab = "params" | "telemetry" | "models";
+export type InspectorTab = "params" | "telemetry" | "models" | "training";
 
 export const DEFAULT_COMPOSER: ComposerState = {
   engine_model: "ace_step",

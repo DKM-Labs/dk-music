@@ -11,7 +11,7 @@ from backend import db
 from backend.config import DB_PATH, FRONTEND_DIST_DIR, OUTPUT_DIR
 from backend.engine import AudioCppEngine
 from backend.jobs import JobManager
-from backend.routes import jobs, media, models, presets, system, tracks
+from backend.routes import jobs, media, models, presets, system, tracks, training
 
 
 def create_app(
@@ -53,6 +53,7 @@ def create_app(
 
     app_inst = FastAPI(title="DK Music Studio · audio.cpp v0.9.6", lifespan=lifespan)
     app_inst.state.db_path = db_path
+    app_inst.state.outputs_dir = outputs_dir
     app_inst.state.engine = engine
     app_inst.state.jobs = jobs_mgr
 
@@ -63,6 +64,7 @@ def create_app(
     app_inst.include_router(presets.router)
     app_inst.include_router(models.router)
     app_inst.include_router(media.router)
+    app_inst.include_router(training.router)
 
     assets_dir = frontend_dist_dir / "assets"
     if assets_dir.is_dir():

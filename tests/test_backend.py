@@ -572,3 +572,742 @@ def test_auto_guidance_resolution(tmp_path: Path):
     assert p_man["request"]["options"]["guidance_scale"] == 6.5
 
 
+def test_training_dataset_builder_adapters_and_validation(tmp_path: Path, monkeypatch):
+    import json
+    import backend.training_service as tsvc
+
+    train_dir = tmp_path / "training"
+    datasets_dir = train_dir / "datasets"
+    runs_dir = train_dir / "runs"
+    adapters_dir = tmp_path / "adapters"
+    hf_dir = tmp_path / "hf_checkpoints"
+    repo_dir = train_dir / "ACE-Step-1.5"
+    out_dir = tmp_path / "outputs"
+    dist_dir = tmp_path / "dist"
+    out_dir.mkdir()
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<html><body>DK Test</body></html>", encoding="utf-8")
+
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", train_dir)
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", datasets_dir)
+    monkeypatch.setattr(tsvc, "RUNS_DIR", runs_dir)
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", adapters_dir)
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", hf_dir)
+    monkeypatch.setattr(tsvc, "ACESTEP_TRAIN_REPO", repo_dir)
+    monkeypatch.setattr(tsvc, "OUTPUT_DIR", out_dir)
+    monkeypatch.setattr(tsvc, "_reconciled_stale", True)
+    monkeypatch.setattr(tsvc, "_runs", {})
+
+    db_path = tmp_path / "train_test.db"
+    db.init_db(db_path=db_path, outputs_dir=out_dir)
+    wav_path = out_dir / "ace_20261129_120000_seed42.wav"
+    sf.write(str(wav_path), np.zeros((48000, 2), dtype=np.float32), 48000)
+    lib_track = db.insert_track(
+        {
+            "filename": "ace_20261129_120000_seed42.wav",
+            "title": "Test Library Song",
+            "family": "ace_step",
+            "style": "cinematic dark synth, 100 bpm",
+            "lyrics": "[verse]\nNeon rain",
+            "params": {"bpm": 100, "language": "en", "keyscale": "A minor"},
+            "duration": 1.0,
+        },
+        db_path=db_path,
+    )
+
+    engine = FakeEngine(out_dir)
+    app = create_app(
+        db_path=db_path,
+        outputs_dir=out_dir,
+        frontend_dist_dir=dist_dir,
+        start_engine=False,
+        engine_instance=engine,
+    )
+
+    with TestClient(app) as client:
+        # Environment reflects uninstalled trainer & missing weights
+        env = client.get("/api/training/environment").json()
+        assert env["repo_installed"] is False
+        assert env["core_ready"] is False
+
+        # Dataset create + metadata patch
+        created = client.post("/api/training/datasets", json={"name": "my_style_ds"})
+        assert created.status_code == 201
+        assert created.json()["name"] == "my_style_ds"
+
+        patched_ds = client.patch(
+            "/api/training/datasets/my_style_ds",
+            json={"custom_tag": "dkstyle", "tag_position": "prepend"},
+        ).json()
+        assert patched_ds["metadata"]["custom_tag"] == "dkstyle"
+
+        # Import track from DK Studio Library
+        imp = client.post(
+            "/api/training/datasets/my_style_ds/import-tracks",
+            json={"track_ids": [lib_track["id"]]},
+        )
+        assert imp.status_code == 200
+        ds_data = imp.json()
+        assert ds_data["tracks"] == 1
+        sample_name = ds_data["samples"][0]["filename"]
+        assert "cinematic dark synth" in ds_data["samples"][0]["caption"]
+        assert "Neon rain" in ds_data["samples"][0]["lyrics"]
+
+        # Upload an audio file directly
+        upload_wav = tmp_path / "upload_clip.wav"
+        sf.write(str(upload_wav), np.zeros((24000, 2), dtype=np.float32), 48000)
+        up = client.post(
+            "/api/training/datasets/my_style_ds/upload",
+            files={"file": ("upload_clip.wav", upload_wav.read_bytes(), "audio/wav")},
+        )
+        assert up.status_code == 200
+        assert up.json()["tracks"] == 2
+
+        # Edit sample metadata & confirm dataset.json persisted
+        edited = client.patch(
+            f"/api/training/datasets/my_style_ds/samples/{sample_name}",
+            json={"caption": "edited dark electronic", "bpm": 124, "is_instrumental": False},
+        )
+        assert edited.status_code == 200
+        edited_sample = next(s for s in edited.json()["samples"] if s["filename"] == sample_name)
+        assert edited_sample["caption"] == "edited dark electronic"
+        assert edited_sample["bpm"] == 124
+
+        ds_json = json.loads((datasets_dir / "my_style_ds" / "dataset.json").read_text(encoding="utf-8"))
+        assert ds_json["metadata"]["custom_tag"] == "dkstyle"
+        assert len(ds_json["samples"]) == 2
+
+        # Starting run before trainer/weights exist returns actionable 400
+        run_err = client.post(
+            "/api/training/runs",
+            json={"dataset_name": "my_style_ds", "run_name": "test_lora", "checkpoint": "acestep-v15-xl-turbo"},
+        )
+        assert run_err.status_code == 400
+        assert "not installed" in run_err.json()["detail"].lower()
+
+        # Adapter discovery finds valid PEFT directory
+        final_dir = adapters_dir / "demo_lora" / "final"
+        final_dir.mkdir(parents=True)
+        (final_dir / "adapter_config.json").write_text(
+            json.dumps({"peft_type": "LORA", "r": 32, "lora_alpha": 64}),
+            encoding="utf-8",
+        )
+        (final_dir / "adapter_model.safetensors").write_bytes(b"fake-safetensors-bytes")
+
+        adapters = client.get("/api/training/adapters").json()
+        assert len(adapters) == 1
+        assert adapters[0]["name"] == "demo_lora"
+        assert adapters[0]["kind"] == "lora"
+        assert adapters[0]["rank"] == 32
+        assert adapters[0]["alpha"] == 64
+
+        # Delete sample & dataset
+        del_s = client.delete(f"/api/training/datasets/my_style_ds/samples/{sample_name}")
+        assert del_s.status_code == 200
+        assert del_s.json()["tracks"] == 1
+        assert client.delete("/api/training/datasets/my_style_ds").status_code == 200
+
+
+def test_training_run_execution_and_log_parsing(tmp_path: Path, monkeypatch):
+    import json
+    import sys
+    import backend.training_service as tsvc
+
+    train_dir = tmp_path / "training"
+    datasets_dir = train_dir / "datasets"
+    runs_dir = train_dir / "runs"
+    adapters_dir = tmp_path / "adapters"
+    hf_dir = tmp_path / "hf_checkpoints"
+    repo_dir = train_dir / "ACE-Step-1.5"
+    out_dir = tmp_path / "outputs"
+    dist_dir = tmp_path / "dist"
+    out_dir.mkdir()
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<html><body>DK Test</body></html>", encoding="utf-8")
+
+    # Create mock ACE-Step 1.5 repo + venv python + HF checkpoints
+    repo_dir.mkdir(parents=True)
+    (repo_dir / ".dk_trainer_ready").write_text("ok", encoding="utf-8")
+    (repo_dir / "train.py").write_text(
+        """
+import argparse, json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "--preprocess" in args:
+    out_idx = args.index("--tensor-output") + 1
+    out_dir = Path(args[out_idx])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "clip.pt").write_bytes(b"pt")
+    print("[Pass 1] Done")
+    print("[Pass 2] Done")
+else:
+    out_idx = args.index("--output-dir") + 1
+    out_dir = Path(args[out_idx]) / "final"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print("Epoch 1/2, Step 1, Loss: 0.4200")
+    print("Epoch 2/2, Step 2, Loss: 0.1800")
+    (out_dir / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 16, "lora_alpha": 32}))
+    (out_dir / "adapter_model.safetensors").write_bytes(b"weights")
+""",
+        encoding="utf-8",
+    )
+    for sub in ("vae", "Qwen3-Embedding-0.6B", "acestep-v15-xl-turbo"):
+        (hf_dir / sub).mkdir(parents=True)
+        (hf_dir / sub / "model.safetensors").write_bytes(b"w")
+
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", train_dir)
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", datasets_dir)
+    monkeypatch.setattr(tsvc, "RUNS_DIR", runs_dir)
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", adapters_dir)
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", hf_dir)
+    monkeypatch.setattr(tsvc, "ACESTEP_TRAIN_REPO", repo_dir)
+    monkeypatch.setattr(tsvc, "OUTPUT_DIR", out_dir)
+    monkeypatch.setattr(tsvc, "find_trainer_python", lambda _r=None: Path(sys.executable))
+    monkeypatch.setattr(tsvc, "_reconciled_stale", True)
+    monkeypatch.setattr(tsvc, "_runs", {})
+
+    class UnloadTrackingEngine(FakeEngine):
+        def __init__(self, d: Path) -> None:
+            super().__init__(d)
+            self.unloaded = False
+
+        def unload_models(self) -> dict[str, Any]:
+            self.unloaded = True
+            return {"unloaded": ["ace_step"]}
+
+    db_path = tmp_path / "run_test.db"
+    engine = UnloadTrackingEngine(out_dir)
+    app = create_app(
+        db_path=db_path,
+        outputs_dir=out_dir,
+        frontend_dist_dir=dist_dir,
+        start_engine=False,
+        engine_instance=engine,
+    )
+
+    with TestClient(app) as client:
+        client.post("/api/training/datasets", json={"name": "smoke_ds"})
+        clip = tmp_path / "clip.wav"
+        sf.write(str(clip), np.zeros((24000, 2), dtype=np.float32), 48000)
+        client.post(
+            "/api/training/datasets/smoke_ds/upload",
+            files={"file": ("clip.wav", clip.read_bytes(), "audio/wav")},
+        )
+
+        res = client.post(
+            "/api/training/runs",
+            json={
+                "dataset_name": "smoke_ds",
+                "run_name": "smoke_lora",
+                "checkpoint": "acestep-v15-xl-turbo",
+                "epochs": 2,
+                "rank": 16,
+                "alpha": 32,
+            },
+        )
+        assert res.status_code == 202
+        run_id = res.json()["id"]
+
+        final_run = None
+        for _ in range(60):
+            cur = client.get(f"/api/training/runs/{run_id}").json()
+            if cur["status"] in ("completed", "failed"):
+                final_run = cur
+                break
+            time.sleep(0.05)
+
+        assert final_run is not None
+        assert final_run["status"] == "completed", final_run.get("error")
+        assert engine.unloaded is True
+        assert final_run["epoch"] == 2
+        assert final_run["step"] == 2
+        assert final_run["loss"] == 0.18
+        assert len(final_run["loss_history"]) == 2
+
+        adapters = client.get("/api/training/adapters").json()
+        assert len(adapters) == 1
+        assert adapters[0]["name"] == "smoke_lora"
+        assert adapters[0]["rank"] == 16
+
+
+def test_training_sanitize_names_and_path_safety():
+    import backend.training_service as tsvc
+
+    assert tsvc.sanitize_name("..\\..\\evil") == "evil"
+    assert tsvc.sanitize_name("a/b c") == "a_b_c"
+    assert tsvc.sanitize_name("...") == ""
+    assert tsvc.sanitize_name("CON") == "_CON"
+    assert tsvc.sanitize_name("con.wav") == "_con.wav"
+    assert tsvc.sanitize_name("song .") == "song"
+
+    try:
+        tsvc._safe_child(Path("safe_root"), "..")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("_safe_child accepted a traversal segment")
+
+
+def test_training_dataset_companions_and_tensor_cache(tmp_path: Path, monkeypatch):
+    import backend.training_service as tsvc
+
+    train_dir = tmp_path / "training"
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", train_dir)
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", train_dir / "datasets")
+    monkeypatch.setattr(tsvc, "RUNS_DIR", train_dir / "runs")
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", tmp_path / "adapters")
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", tmp_path / "hf_checkpoints")
+    monkeypatch.setattr(tsvc, "_reconciled_stale", True)
+    monkeypatch.setattr(tsvc, "_runs", {})
+
+    tsvc.create_dataset("companions")
+    ds_dir = train_dir / "datasets" / "companions"
+    sf.write(str(ds_dir / "clip.wav"), np.zeros((4800, 2), dtype=np.float32), 48000)
+    doc = tsvc._read_dataset_doc(ds_dir)
+    doc["samples"].append({
+        "filename": "clip.wav",
+        "audio_path": "clip.wav",
+        "caption": "first caption",
+        "lyrics": "la la",
+        "is_instrumental": False,
+    })
+    tsvc._write_dataset_doc(ds_dir, doc)
+    tensors_dir = ds_dir / "tensors"
+    tensors_dir.mkdir()
+    (tensors_dir / "clip.pt").write_bytes(b"tensor")
+
+    assert (ds_dir / "clip.caption.txt").is_file()
+    assert (ds_dir / "clip.lyrics.txt").is_file()
+
+    updated = tsvc.update_dataset_sample("companions", "clip.wav", {"caption": "", "lyrics": ""})
+    assert updated["tracks"] == 1
+    assert not (ds_dir / "clip.caption.txt").exists()
+    assert not (ds_dir / "clip.lyrics.txt").exists()
+    assert not (tensors_dir / "clip.pt").exists()
+
+    # Malformed entries in dataset.json are ignored instead of crashing reads.
+    (ds_dir / "dataset.json").write_text(
+        '{"samples": ["not-a-sample", {"filename": "clip.wav"}]}',
+        encoding="utf-8",
+    )
+    detail = tsvc.get_dataset_detail("companions")
+    assert detail["exists"] is True
+    assert detail["tracks"] == 1
+
+    # Removing the audio prunes the sample and its stale tensor cache.
+    (tensors_dir / "clip.pt").write_bytes(b"tensor")
+    (ds_dir / "clip.wav").unlink()
+    detail = tsvc.get_dataset_detail("companions")
+    assert detail["tracks"] == 0
+    assert not (tensors_dir / "clip.pt").exists()
+
+
+def test_training_stop_keeps_terminal_state_and_does_not_deadlock(tmp_path: Path, monkeypatch):
+    import json
+    import threading
+    import backend.training_service as tsvc
+
+    train_dir = tmp_path / "training"
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", train_dir)
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", train_dir / "datasets")
+    monkeypatch.setattr(tsvc, "RUNS_DIR", train_dir / "runs")
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", tmp_path / "adapters")
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", tmp_path / "hf_checkpoints")
+    monkeypatch.setattr(tsvc, "_reconciled_stale", True)
+    monkeypatch.setattr(tsvc, "_runs", {})
+
+    # Stopping an already finished run must not rewrite it as stopped.
+    done_dir = train_dir / "runs" / "aaaaaaaa"
+    done_dir.mkdir(parents=True)
+    done = {
+        "id": "aaaaaaaa",
+        "name": "done_run",
+        "status": "completed",
+        "phase": "done",
+        "run_dir": str(done_dir),
+        "created_at": time.time(),
+        "finished_at": time.time(),
+    }
+    tsvc._save_run_meta(done)
+    tsvc._runs["aaaaaaaa"] = {**done, "_cancelled": False, "_proc": None}
+    assert tsvc.stop_training_run("aaaaaaaa")["status"] == "completed"
+    assert tsvc.get_run("aaaaaaaa")["status"] == "completed"
+
+    # Stopping a run that only exists on disk used to deadlock on _runs_lock.
+    meta_dir = train_dir / "runs" / "bbbbbbbb"
+    meta_dir.mkdir(parents=True)
+    (meta_dir / "meta.json").write_text(
+        json.dumps({"id": "bbbbbbbb", "status": "stopped", "phase": "stopped", "run_dir": str(meta_dir)}),
+        encoding="utf-8",
+    )
+    result: dict[str, Any] = {}
+
+    def _stop_meta_only() -> None:
+        result["run"] = tsvc.stop_training_run("bbbbbbbb")
+
+    thread = threading.Thread(target=_stop_meta_only, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive(), "stop_training_run deadlocked"
+    assert result["run"]["status"] == "stopped"
+
+    # An active run that only exists on disk is marked stopped too.
+    running_dir = train_dir / "runs" / "dddddddd"
+    running_dir.mkdir(parents=True)
+    (running_dir / "meta.json").write_text(
+        json.dumps({"id": "dddddddd", "status": "running", "phase": "training", "run_dir": str(running_dir)}),
+        encoding="utf-8",
+    )
+    stopped_meta = tsvc.stop_training_run("dddddddd")
+    assert stopped_meta["status"] == "stopped"
+    assert stopped_meta["phase"] == "stopped"
+
+    # An active in-memory run is stopped and persisted.
+    active_dir = train_dir / "runs" / "cccccccc"
+    active_dir.mkdir(parents=True)
+    active = {
+        "id": "cccccccc",
+        "name": "active_run",
+        "status": "running",
+        "phase": "training",
+        "run_dir": str(active_dir),
+        "created_at": time.time(),
+    }
+    tsvc._save_run_meta(active)
+    tsvc._runs["cccccccc"] = {**active, "_cancelled": False, "_proc": None}
+    assert tsvc.stop_training_run("cccccccc")["status"] == "stopped"
+    meta = json.loads((active_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "stopped"
+    assert meta["phase"] == "stopped"
+
+
+def test_training_preprocess_stop_is_not_overwritten(tmp_path: Path, monkeypatch):
+    import sys
+    import backend.training_service as tsvc
+
+    train_dir = tmp_path / "training"
+    repo_dir = train_dir / "ACE-Step-1.5"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "train.py").write_text("# mock trainer\n", encoding="utf-8")
+    (repo_dir / ".dk_trainer_ready").write_text("ok", encoding="utf-8")
+    hf_dir = tmp_path / "hf_checkpoints"
+    for sub in ("vae", "Qwen3-Embedding-0.6B", "acestep-v15-xl-turbo"):
+        (hf_dir / sub).mkdir(parents=True)
+        (hf_dir / sub / "model.safetensors").write_bytes(b"w")
+
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", train_dir)
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", train_dir / "datasets")
+    monkeypatch.setattr(tsvc, "RUNS_DIR", train_dir / "runs")
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", tmp_path / "adapters")
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", hf_dir)
+    monkeypatch.setattr(tsvc, "ACESTEP_TRAIN_REPO", repo_dir)
+    monkeypatch.setattr(tsvc, "find_trainer_python", lambda _r=None: Path(sys.executable))
+    monkeypatch.setattr(tsvc, "_reconciled_stale", True)
+    monkeypatch.setattr(tsvc, "_runs", {})
+
+    tsvc.create_dataset("prep_ds")
+    ds_dir = train_dir / "datasets" / "prep_ds"
+    sf.write(str(ds_dir / "clip.wav"), np.zeros((4800, 2), dtype=np.float32), 48000)
+    doc = tsvc._read_dataset_doc(ds_dir)
+    doc["samples"].append({
+        "filename": "clip.wav",
+        "audio_path": "clip.wav",
+        "caption": "cap",
+        "lyrics": "[Instrumental]",
+        "is_instrumental": True,
+    })
+    tsvc._write_dataset_doc(ds_dir, doc)
+
+    terminated: list[Any] = []
+    monkeypatch.setattr(tsvc, "_terminate_process_tree", lambda proc: terminated.append(proc))
+
+    class FakeProc:
+        pid = 12345
+
+        def poll(self) -> None:
+            return None
+
+    def fake_stream(cmd, cwd, on_line, on_spawn=None):
+        on_line("[Pass 1] fake")
+        tsvc.stop_training_run(next(iter(tsvc._runs)))
+        if on_spawn:
+            on_spawn(FakeProc())  # spawn lands after the stop request
+        return 0  # the process "succeeds" after the stop request
+
+    monkeypatch.setattr(tsvc, "_stream_process", fake_stream)
+
+    run = tsvc.start_preprocess_only("prep_ds", "acestep-v15-xl-turbo", 60.0, None, None)
+    final = None
+    for _ in range(200):
+        cur = tsvc.get_run(run["id"])
+        if cur["status"] in ("completed", "failed", "stopped"):
+            final = cur
+            break
+        time.sleep(0.01)
+    assert final is not None
+    assert final["status"] == "stopped"
+    assert terminated, "a process spawned after stop should have been terminated"
+
+
+def test_training_adapter_discovery_and_deletion(tmp_path: Path, monkeypatch):
+    import backend.training_service as tsvc
+
+    adapters_dir = tmp_path / "adapters"
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", tmp_path / "training")
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", tmp_path / "training" / "datasets")
+    monkeypatch.setattr(tsvc, "RUNS_DIR", tmp_path / "training" / "runs")
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", adapters_dir)
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", tmp_path / "hf_checkpoints")
+
+    checkpoint = adapters_dir / "run_a" / "checkpoints" / "checkpoint-10"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "adapter_model.safetensors").write_bytes(b"w")
+    flat = adapters_dir / "flat_lora.safetensors"
+    flat.write_bytes(b"w")
+
+    names = {a["name"] for a in tsvc.list_adapters()}
+    assert "run_a/checkpoint-10" in names
+    assert "flat_lora" in names
+
+    assert tsvc.delete_adapter("run_a/checkpoint-10") is True
+    assert not checkpoint.exists()
+    assert tsvc.delete_adapter("flat_lora") is True
+    assert not flat.exists()
+    assert tsvc.delete_adapter("missing/adapter") is False
+
+
+def test_training_adapter_delete_api_and_preprocess_validation(tmp_path: Path, monkeypatch):
+    import backend.training_service as tsvc
+
+    train_dir = tmp_path / "training"
+    adapters_dir = tmp_path / "adapters"
+    out_dir = tmp_path / "outputs"
+    dist_dir = tmp_path / "dist"
+    out_dir.mkdir()
+    dist_dir.mkdir()
+    (dist_dir / "index.html").write_text("<html><body>DK Test</body></html>", encoding="utf-8")
+
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", train_dir)
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", train_dir / "datasets")
+    monkeypatch.setattr(tsvc, "RUNS_DIR", train_dir / "runs")
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", adapters_dir)
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", tmp_path / "hf_checkpoints")
+    monkeypatch.setattr(tsvc, "_reconciled_stale", True)
+    monkeypatch.setattr(tsvc, "_runs", {})
+
+    nested = adapters_dir / "run_b" / "checkpoints" / "checkpoint-5"
+    nested.mkdir(parents=True)
+    (nested / "adapter_model.safetensors").write_bytes(b"w")
+
+    engine = FakeEngine(out_dir)
+    app = create_app(
+        db_path=tmp_path / "adapter_api.db",
+        outputs_dir=out_dir,
+        frontend_dist_dir=dist_dir,
+        start_engine=False,
+        engine_instance=engine,
+    )
+    with TestClient(app) as client:
+        adapters = client.get("/api/training/adapters").json()
+        assert any(a["name"] == "run_b/checkpoint-5" for a in adapters)
+        res = client.delete("/api/training/adapters/run_b%2Fcheckpoint-5")
+        assert res.status_code == 200, res.text
+        assert not nested.exists()
+        assert client.delete("/api/training/adapters/does-not-exist").status_code == 404
+
+        # Invalid durations are rejected before touching the dataset.
+        bad = client.post(
+            "/api/training/datasets/whatever/preprocess",
+            json={"max_duration": -5},
+        )
+        assert bad.status_code == 422
+
+        # Names that sanitize to nothing are treated as not found, not 500.
+        assert client.delete("/api/training/datasets/%2E%2E%2E").status_code == 404
+
+
+def test_training_reconcile_stale_runs_marks_phase(tmp_path: Path, monkeypatch):
+    import json
+    import backend.training_service as tsvc
+
+    runs_dir = tmp_path / "runs"
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", tmp_path)
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", tmp_path / "datasets")
+    monkeypatch.setattr(tsvc, "RUNS_DIR", runs_dir)
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", tmp_path / "adapters")
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", tmp_path / "hf_checkpoints")
+    monkeypatch.setattr(tsvc, "_reconciled_stale", False)
+    monkeypatch.setattr(tsvc, "_runs", {})
+
+    run_dir = runs_dir / "deadbeef"
+    run_dir.mkdir(parents=True)
+    (run_dir / "meta.json").write_text(
+        json.dumps({"id": "deadbeef", "status": "running", "phase": "training", "created_at": 1}),
+        encoding="utf-8",
+    )
+
+    runs = tsvc.list_runs()
+    assert runs[0]["status"] == "stopped"
+    assert runs[0]["phase"] == "stopped"
+    meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "stopped"
+    assert meta["phase"] == "stopped"
+
+
+def test_training_cli_argv_matches_real_parser(tmp_path: Path):
+    import subprocess
+    import backend.training_service as tsvc
+
+    repo_dir = tsvc.ACESTEP_TRAIN_REPO
+    trainer_py = tsvc.find_trainer_python()
+    pre_cmd = tsvc._build_preprocess_cmd(
+        trainer_py=Path("python.exe"),
+        train_py=repo_dir / "train.py",
+        checkpoint_dir=tmp_path / "checkpoints",
+        checkpoint="acestep-v15-xl-turbo",
+        dataset_json=tmp_path / "dataset.json",
+        tensors_dir=tmp_path / "tensors",
+        max_duration=60.0,
+    )
+    train_cmd = tsvc._build_train_cmd(
+        trainer_py=Path("python.exe"),
+        train_py=repo_dir / "train.py",
+        checkpoint_dir=tmp_path / "checkpoints",
+        checkpoint="acestep-v15-xl-turbo",
+        tensors_dir=tmp_path / "tensors",
+        adapters_out=tmp_path / "adapters",
+        params={"epochs": 1},
+    )
+
+    # Root flags must precede the subcommand, and the fixed subparser's
+    # required path flags must be present on both paths.
+    for cmd in (pre_cmd, train_cmd):
+        fixed_idx = cmd.index("fixed")
+        assert "--plain" in cmd[:fixed_idx]
+        assert "--dataset-dir" in cmd[fixed_idx:]
+        assert "--output-dir" in cmd[fixed_idx:]
+    assert "--yes" in train_cmd[:train_cmd.index("fixed")]
+
+    if trainer_py is None or not (repo_dir / "train.py").is_file():
+        import pytest
+        pytest.skip("ACE-Step 1.5 trainer repo/venv is not installed")
+
+    script = (
+        "import sys\n"
+        "sys.argv = ['train.py'] + sys.argv[1:]\n"
+        "from acestep.training_v2.cli.args import build_root_parser\n"
+        "build_root_parser().parse_args()\n"
+    )
+    for cmd in (pre_cmd, train_cmd):
+        res = subprocess.run(
+            [str(trainer_py), "-c", script, *cmd[2:]],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res.returncode == 0, res.stderr
+
+
+def test_training_rejects_existing_adapter_output(tmp_path: Path, monkeypatch):
+    import backend.training_service as tsvc
+
+    train_dir = tmp_path / "training"
+    adapters_dir = tmp_path / "adapters"
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", train_dir)
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", train_dir / "datasets")
+    monkeypatch.setattr(tsvc, "RUNS_DIR", train_dir / "runs")
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", adapters_dir)
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", tmp_path / "hf_checkpoints")
+    monkeypatch.setattr(tsvc, "_reconciled_stale", True)
+    monkeypatch.setattr(tsvc, "_runs", {})
+    monkeypatch.setattr(
+        tsvc,
+        "validate_run_prerequisites",
+        lambda dataset_name, checkpoint: {"name": dataset_name, "path": str(tmp_path), "tracks": 1, "preprocessed": True},
+    )
+
+    existing = adapters_dir / "taken_name" / "final"
+    existing.mkdir(parents=True)
+    (existing / "adapter_model.safetensors").write_bytes(b"old weights")
+
+    try:
+        tsvc.start_training_run(
+            {"dataset_name": "any_ds", "run_name": "taken_name", "checkpoint": "acestep-v15-xl-turbo"},
+            None,
+            None,
+        )
+    except ValueError as exc:
+        assert "already exists" in str(exc)
+    else:
+        raise AssertionError("existing adapter output was silently reused")
+
+
+def test_training_reconcile_terminates_orphaned_trainer(tmp_path: Path, monkeypatch):
+    import json
+    import backend.training_service as tsvc
+
+    runs_dir = tmp_path / "runs"
+    monkeypatch.setattr(tsvc, "TRAINING_DIR", tmp_path)
+    monkeypatch.setattr(tsvc, "DATASETS_DIR", tmp_path / "datasets")
+    monkeypatch.setattr(tsvc, "RUNS_DIR", runs_dir)
+    monkeypatch.setattr(tsvc, "ADAPTERS_DIR", tmp_path / "adapters")
+    monkeypatch.setattr(tsvc, "HF_CHECKPOINTS_DIR", tmp_path / "hf_checkpoints")
+    monkeypatch.setattr(tsvc, "_reconciled_stale", False)
+    monkeypatch.setattr(tsvc, "_runs", {})
+
+    killed: list[int] = []
+    monkeypatch.setattr(tsvc, "_pid_looks_like_trainer", lambda pid: pid == 424242)
+    monkeypatch.setattr(tsvc, "_terminate_pid_tree", lambda pid: killed.append(pid))
+
+    for run_id, pid in (("aaaaaaaa", 424242), ("bbbbbbbb", 111111)):
+        run_dir = runs_dir / run_id
+        run_dir.mkdir(parents=True)
+        (run_dir / "meta.json").write_text(
+            json.dumps({
+                "id": run_id,
+                "status": "running",
+                "phase": "training",
+                "trainer_pid": pid,
+                "run_dir": str(run_dir),
+            }),
+            encoding="utf-8",
+        )
+
+    runs = tsvc.list_runs()
+    assert killed == [424242]
+    assert all(r["status"] == "stopped" for r in runs)
+    assert all(r["trainer_pid"] is None for r in runs)
+
+
+def test_training_log_stream_stops_when_run_deleted(tmp_path: Path, monkeypatch):
+    import asyncio
+    import backend.routes.training as training_route
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "train.log").write_text("line one\n", encoding="utf-8")
+
+    calls = {"count": 0}
+
+    def fake_get_run(run_id: str):
+        calls["count"] += 1
+        if calls["count"] <= 2:
+            return {"id": run_id, "status": "running", "run_dir": str(run_dir)}
+        return None
+
+    monkeypatch.setattr(training_route.svc, "get_run", fake_get_run)
+    response = training_route.stream_run_logs("abcdef")
+
+    async def _collect() -> list[str]:
+        chunks: list[str] = []
+        async for chunk in response.body_iterator:
+            chunks.append(chunk)
+        return chunks
+
+    chunks = asyncio.run(asyncio.wait_for(_collect(), timeout=5))
+    assert any('"done": true' in chunk for chunk in chunks)
+
+
+
+

@@ -21,6 +21,7 @@ audiocpp_config.json
 # External engine binaries & downloaded model weights (multi-GB)
 audio_cpp/
 models/
+training/
 
 # Tooling / OS
 .hallmark/

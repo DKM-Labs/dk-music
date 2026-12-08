@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
   Download,
@@ -11,6 +11,9 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { trainingApi } from "../api/trainingClient";
+import { TrainingPanel } from "./TrainingPanel";
+import type { TrainAdapter } from "../types/training";
 import {
   ACE_ROUTE_DESCRIPTIONS,
   ACE_VARIANT_DESCRIPTIONS,
@@ -70,6 +73,25 @@ export function InspectorDrawer({
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [unloading, setUnloading] = useState(false);
   const [modelMsg, setModelMsg] = useState("");
+  const [savedAdapters, setSavedAdapters] = useState<TrainAdapter[]>([]);
+
+  const analysis = useMemo(() => analyzeComposerParams(composer), [composer]);
+
+  useEffect(() => {
+    if (!open || tab !== "params") return;
+    let cancelled = false;
+    trainingApi
+      .listAdapters()
+      .then((adapters) => {
+        if (!cancelled) setSavedAdapters(adapters);
+      })
+      .catch(() => {
+        // Adapter list is optional; keep any previously loaded entries.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tab]);
 
   if (!open) return null;
 
@@ -77,7 +99,6 @@ export function InspectorDrawer({
   const installedAce = status?.installed_packages?.ace_step ?? {};
   const installedYue = status?.installed_packages?.yue2 ?? {};
   const needsSource = isAce && composer.ace_route !== "text2music";
-  const analysis = useMemo(() => analyzeComposerParams(composer), [composer]);
 
   const handleUpload = async (file: File | undefined, field: "reference_audio" | "source_audio") => {
     if (!file) return;
@@ -114,6 +135,7 @@ export function InspectorDrawer({
                 ["params", "Parameters"],
                 ["telemetry", "Telemetry"],
                 ["models", "Models"],
+                ["training", "Training"],
               ] as [InspectorTab, string][]
             ).map(([id, label]) => (
               <button
@@ -121,7 +143,7 @@ export function InspectorDrawer({
                 type="button"
                 aria-pressed={tab === id}
                 onClick={() => onTabChange(id)}
-                className="kiln-btn-ghost px-3 text-xs"
+                className="kiln-btn-ghost px-2.5 text-xs"
                 style={{ minHeight: "30px" }}
               >
                 {label}
@@ -581,17 +603,40 @@ export function InspectorDrawer({
                   )}
 
                   <div>
-                    <label className="block text-xs mb-1" style={{ color: "var(--color-muted)" }}>
-                      Adapter (LoRA / LoKr)
-                    </label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs" style={{ color: "var(--color-muted)" }}>
+                        Adapter (LoRA / LoKr)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => onTabChange("training")}
+                        className="text-[11px] hover:underline cursor-pointer"
+                        style={{ color: "var(--color-accent)" }}
+                      >
+                        Train new
+                      </button>
+                    </div>
                     <div className="flex gap-1.5">
                       <input
                         type="text"
                         value={composer.ace_lora}
                         onChange={(e) => onComposerChange({ ace_lora: e.target.value })}
                         placeholder="Path to adapter"
+                        aria-label="Adapter path"
                         className="kiln-input flex-1 px-2.5 py-1.5 text-xs min-w-0"
                       />
+                      {composer.ace_lora && (
+                        <button
+                          type="button"
+                          onClick={() => onComposerChange({ ace_lora: "" })}
+                          title="Clear adapter"
+                          aria-label="Clear adapter"
+                          className="kiln-btn-ghost px-2 shrink-0"
+                          style={{ minHeight: "34px" }}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       <input
                         type="number"
                         step={0.1}
@@ -599,9 +644,30 @@ export function InspectorDrawer({
                         onChange={(e) =>
                           onComposerChange({ ace_lora_scale: parseFloat(e.target.value) || 1.0 })
                         }
+                        aria-label="Adapter scale"
                         className="kiln-input w-16 px-2 py-1.5 text-xs"
                       />
                     </div>
+                    {savedAdapters.length > 0 && (
+                      <select
+                        value={savedAdapters.some((a) => a.path === composer.ace_lora) ? composer.ace_lora : ""}
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            onComposerChange({ ace_lora: e.target.value });
+                          }
+                        }}
+                        aria-label="Choose trained adapter"
+                        className="kiln-input w-full mt-1.5 px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="">Choose trained adapter...</option>
+                        {savedAdapters.map((ad) => (
+                          <option key={ad.path} value={ad.path}>
+                            {ad.name} ({ad.kind.toUpperCase()}
+                            {ad.rank ? ` r=${ad.rank}` : ""})
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -985,6 +1051,17 @@ export function InspectorDrawer({
                 })}
               </div>
             </div>
+          )}
+
+          {tab === "training" && (
+            <TrainingPanel
+              recentTracks={recentTracks}
+              activeLoraPath={composer.ace_lora}
+              onUseAdapter={(path) => {
+                onComposerChange({ ace_lora: path, engine_model: "ace_step" });
+                onTabChange("params");
+              }}
+            />
           )}
         </div>
       </aside>
