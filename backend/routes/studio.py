@@ -77,6 +77,11 @@ class ClipPatchRequest(BaseModel):
     fade_out: Optional[float] = None
     loop: Optional[bool] = None
     reverse: Optional[bool] = None
+    pitch_semitones: Optional[float] = None
+
+
+class DuplicateProjectRequest(BaseModel):
+    name: Optional[str] = None
 
 
 class ImportTrackRequest(BaseModel):
@@ -223,7 +228,16 @@ def _validate_synth(synth: Any) -> None:
         raise HTTPException(status_code=400, detail="synth payload is too large.")
 
 
-def _validate_automation(automation: Any) -> dict[str, list[dict[str, float]]]:
+def _validate_automation(
+    automation: Any,
+    base: Optional[dict[str, Any]] = None,
+) -> dict[str, list[dict[str, float]]]:
+    """Validate an automation payload, merging lanes omitted from the patch.
+
+    ``base`` holds the track's stored automation; a lane absent from
+    ``automation`` keeps its stored points, while an explicit empty list clears
+    it.
+    """
     if not isinstance(automation, dict):
         raise HTTPException(status_code=400, detail="automation must be an object.")
     unknown = set(automation) - set(AUTOMATION_LANES)
@@ -234,6 +248,10 @@ def _validate_automation(automation: Any) -> dict[str, list[dict[str, float]]]:
         )
     normalized: dict[str, list[dict[str, float]]] = {}
     for lane in AUTOMATION_LANES:
+        if lane not in automation and isinstance(base, dict):
+            existing = base.get(lane)
+            normalized[lane] = existing if isinstance(existing, list) else []
+            continue
         points = automation.get(lane)
         if points is None:
             points = []
@@ -390,6 +408,52 @@ def delete_project(project_id: str, request: Request):
     return {"deleted": True, "id": project_id}
 
 
+@router.post("/{project_id}/duplicate", status_code=201)
+def duplicate_project(
+    project_id: str,
+    request: Request,
+    req: Optional[DuplicateProjectRequest] = None,
+):
+    project = _require_project(project_id, request)
+    name = f"{project['name']} (Copy)"
+    if req is not None and req.name is not None:
+        name = req.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Project name cannot be empty.")
+
+    outputs_dir = _outputs_dir(request)
+    # Validate every clip source before creating anything.
+    for track in project["tracks"]:
+        for clip in track["clips"]:
+            try:
+                path = studio_service.resolve_source(str(clip["source"]), outputs_dir, project_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if not path.is_file():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Clip source not found: {clip['source']}",
+                )
+
+    created = db.insert_project(name=name, bpm=project["bpm"], db_path=_db_path(request))
+    new_id = created["id"]
+    try:
+        db.update_project(new_id, {"master_gain": project["master_gain"]}, db_path=_db_path(request))
+        source_map = studio_service.copy_project_assets(outputs_dir, project_id, new_id)
+        cloned = db.clone_project_content(
+            project_id, new_id, source_map, db_path=_db_path(request)
+        )
+    except Exception:
+        try:
+            studio_service.delete_project_assets(outputs_dir, new_id)
+        finally:
+            db.delete_project(new_id, db_path=_db_path(request))
+        raise
+    if not cloned:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return cloned
+
+
 @router.post("/{project_id}/tracks")
 def create_track(project_id: str, req: TrackCreateRequest, request: Request):
     _require_project(project_id, request)
@@ -409,7 +473,8 @@ def create_track(project_id: str, req: TrackCreateRequest, request: Request):
 @router.patch("/{project_id}/tracks/{track_id}")
 def patch_track(project_id: str, track_id: str, req: TrackPatchRequest, request: Request):
     _require_project(project_id, request)
-    if not db.get_project_track(project_id, track_id, db_path=_db_path(request)):
+    track = db.get_project_track(project_id, track_id, db_path=_db_path(request))
+    if not track:
         raise HTTPException(status_code=404, detail="Track not found.")
     updates = req.model_dump(exclude_none=True)
     if "name" in updates:
@@ -435,7 +500,9 @@ def patch_track(project_id: str, track_id: str, req: TrackPatchRequest, request:
     if "synth" in updates:
         _validate_synth(updates["synth"])
     if "automation" in updates:
-        updates["automation"] = _validate_automation(updates["automation"])
+        updates["automation"] = _validate_automation(
+            updates["automation"], base=track.get("automation")
+        )
     return db.update_project_track(project_id, track_id, updates, db_path=_db_path(request))
 
 
@@ -557,6 +624,11 @@ def patch_clip(project_id: str, clip_id: str, req: ClipPatchRequest, request: Re
             raise HTTPException(status_code=404, detail="Track not found.")
         if str(target.get("kind") or "audio") == "midi":
             raise HTTPException(status_code=400, detail="Clips cannot be attached to a MIDI track.")
+    if "pitch_semitones" in updates:
+        pitch = _finite(updates["pitch_semitones"], "pitch_semitones")
+        if not -24 <= pitch <= 24:
+            raise HTTPException(status_code=400, detail="pitch_semitones must be between -24 and 24.")
+        updates["pitch_semitones"] = pitch
     merged = {**clip, **updates}
     _validate_clip_numbers(
         float(merged["start_sec"]),
@@ -593,7 +665,7 @@ async def import_midi(
     if Path(file.filename or "").suffix.lower() not in (".mid", ".midi"):
         raise HTTPException(status_code=400, detail="Only .mid or .midi files are supported.")
 
-    payload = await file.read()
+    payload = await file.read(MAX_MIDI_FILE_BYTES + 1)
     if len(payload) > MAX_MIDI_FILE_BYTES:
         raise HTTPException(status_code=400, detail="MIDI file is too large (max 5 MB).")
     try:

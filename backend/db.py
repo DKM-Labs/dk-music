@@ -150,6 +150,7 @@ def init_db(db_path: Path = DB_PATH, outputs_dir: Path = OUTPUT_DIR) -> None:
                 fade_out REAL DEFAULT 0,
                 loop INTEGER DEFAULT 0,
                 reverse INTEGER DEFAULT 0,
+                pitch_semitones REAL DEFAULT 0,
                 created_at REAL NOT NULL
             );
             """
@@ -172,6 +173,7 @@ def init_db(db_path: Path = DB_PATH, outputs_dir: Path = OUTPUT_DIR) -> None:
             {
                 "loop": "INTEGER DEFAULT 0",
                 "reverse": "INTEGER DEFAULT 0",
+                "pitch_semitones": "REAL DEFAULT 0",
             },
         )
 
@@ -584,6 +586,7 @@ def _row_to_project_clip(row: sqlite3.Row) -> dict[str, Any]:
         "gain": 1.0,
         "fade_in": 0.0,
         "fade_out": 0.0,
+        "pitch_semitones": 0.0,
     }
     for key, default in defaults.items():
         d[key] = float(d[key]) if d.get(key) is not None else default
@@ -734,6 +737,85 @@ def delete_project(project_id: str, db_path: Path = DB_PATH) -> Optional[dict[st
     with get_conn(db_path) as conn:
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
     return project
+
+
+def clone_project_content(
+    source_project_id: str,
+    target_project_id: str,
+    clip_source_map: Optional[dict[str, str]] = None,
+    db_path: Path = DB_PATH,
+) -> Optional[dict[str, Any]]:
+    """Copy every track and clip of one project into an existing project.
+
+    ``clip_source_map`` rewrites clip sources, typically after the asset files
+    were copied into the target project's asset directory.
+    """
+    project = get_project(source_project_id, db_path)
+    if not project:
+        return None
+    source_map = clip_source_map or {}
+    now = time.time()
+    with get_conn(db_path) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM projects WHERE id = ?", (target_project_id,)
+        ).fetchone()
+        if not exists:
+            return None
+        for track in project["tracks"]:
+            new_track_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO project_tracks (
+                    id, project_id, name, kind, color, volume, pan, muted, soloed, position,
+                    effects_json, notes_json, synth_json, automation_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_track_id,
+                    target_project_id,
+                    track["name"],
+                    track["kind"],
+                    track["color"],
+                    track["volume"],
+                    track["pan"],
+                    1 if track["muted"] else 0,
+                    1 if track["soloed"] else 0,
+                    track["position"],
+                    json.dumps(track["effects"]),
+                    json.dumps(track["notes"]),
+                    json.dumps(track["synth"]),
+                    json.dumps(track["automation"]),
+                    now,
+                ),
+            )
+            for clip in track["clips"]:
+                if clip["source"] not in source_map:
+                    raise ValueError(f"Missing asset for clip source: {clip['source']}")
+                conn.execute(
+                    """
+                    INSERT INTO project_clips (
+                        id, track_id, source, start_sec, offset_sec, duration_sec,
+                        gain, fade_in, fade_out, loop, reverse, pitch_semitones, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        new_track_id,
+                        source_map[clip["source"]],
+                        clip["start_sec"],
+                        clip["offset_sec"],
+                        clip["duration_sec"],
+                        clip["gain"],
+                        clip["fade_in"],
+                        clip["fade_out"],
+                        1 if clip["loop"] else 0,
+                        1 if clip["reverse"] else 0,
+                        clip["pitch_semitones"],
+                        now,
+                    ),
+                )
+        _touch_project(conn, target_project_id, now)
+    return get_project(target_project_id, db_path)
 
 
 def get_project_track(
@@ -904,7 +986,7 @@ def update_project_clip(
 ) -> Optional[dict[str, Any]]:
     allowed = {
         "track_id", "start_sec", "offset_sec", "duration_sec",
-        "gain", "fade_in", "fade_out", "loop", "reverse",
+        "gain", "fade_in", "fade_out", "loop", "reverse", "pitch_semitones",
     }
     sets = []
     args: list[Any] = []

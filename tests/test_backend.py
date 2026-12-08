@@ -1873,7 +1873,7 @@ def test_studio_track_columns_migration(tmp_path: Path):
         track_columns = {row["name"] for row in migrated.execute("PRAGMA table_info(project_tracks)")}
         clip_columns = {row["name"] for row in migrated.execute("PRAGMA table_info(project_clips)")}
     assert {"effects_json", "notes_json", "synth_json", "automation_json"} <= track_columns
-    assert {"loop", "reverse"} <= clip_columns
+    assert {"loop", "reverse", "pitch_semitones"} <= clip_columns
 
 
 def test_studio_track_midi_effects_roundtrip_and_validation(tmp_path: Path):
@@ -2174,7 +2174,7 @@ def test_studio_automation_roundtrip_validation_and_mixdown(tmp_path: Path):
         source = _write_asset(out_dir, pid, "auto.wav", np.full((96000, 2), 1.0, dtype=np.float32))
         client.patch(
             f"/api/projects/{pid}/tracks/{tid}",
-            json={"automation": {"volume": [{"t": 0.0, "v": 0.0}, {"t": 2.0, "v": 1.0}]}},
+            json={"automation": {"volume": [{"t": 0.0, "v": 0.0}, {"t": 2.0, "v": 1.0}], "pan": []}},
         )
         client.post(
             f"/api/projects/{pid}/tracks/{tid}/clips",
@@ -2362,6 +2362,189 @@ def test_studio_midi_file_import_export(tmp_path: Path):
             f"/api/projects/{pid}/tracks/{midi_id}/import-midi",
             files={"file": ("x.mid", b"definitely not midi", "audio/midi")},
         ).status_code == 400
+
+
+def test_studio_clip_pitch_semitones(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Pitch"}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={"name": "Tone"}).json()["id"]
+        sr = 48000
+        t = np.arange(sr, dtype=np.float32) / sr
+        tone = 0.5 * np.sin(2 * np.pi * 440.0 * t)
+        source = _write_asset(out_dir, pid, "tone.wav", np.column_stack([tone, tone]))
+        clip = client.post(
+            f"/api/projects/{pid}/tracks/{tid}/clips",
+            json={"source": source, "duration_sec": 1.0},
+        ).json()
+        assert clip["pitch_semitones"] == 0.0
+
+        def export() -> tuple[np.ndarray, int]:
+            res = client.post(f"/api/projects/{pid}/export", json={})
+            assert res.status_code == 200, res.text
+            data, _ = sf.read(str(out_dir / res.json()["filename"]), always_2d=True)
+            return data[:, 0], data.shape[0]
+
+        def peak(data: np.ndarray) -> float:
+            window = data[:24000]
+            spectrum = np.abs(np.fft.rfft(window * np.hanning(window.shape[0])))
+            freqs = np.fft.rfftfreq(window.shape[0], 1 / sr)
+            return float(freqs[int(np.argmax(spectrum))])
+
+        base, length = export()
+        assert abs(peak(base) - 440.0) < 5.0
+        assert length == sr
+
+        patched = client.patch(
+            f"/api/projects/{pid}/clips/{clip['id']}", json={"pitch_semitones": 12}
+        ).json()
+        assert patched["pitch_semitones"] == 12.0
+        octave, length = export()
+        assert abs(peak(octave) - 880.0) < 10.0
+        assert length == sr  # duration preserved
+
+        assert client.patch(
+            f"/api/projects/{pid}/clips/{clip['id']}", json={"pitch_semitones": 25}
+        ).status_code == 400
+        assert client.patch(
+            f"/api/projects/{pid}/clips/{clip['id']}", json={"pitch_semitones": -25}
+        ).status_code == 400
+
+        # Reverse composes with the pitch resample.
+        client.patch(f"/api/projects/{pid}/clips/{clip['id']}", json={"reverse": True})
+        reversed_data, _ = export()
+        assert abs(peak(reversed_data) - 880.0) < 10.0
+
+        # Loop fills the clip when the pitched slice runs out of source.
+        client.patch(f"/api/projects/{pid}/tracks/{tid}", json={"muted": True})
+        short_tone = tone[:12000]
+        short = _write_asset(out_dir, pid, "short.wav", np.column_stack([short_tone, short_tone]))
+        tid2 = client.post(f"/api/projects/{pid}/tracks", json={"name": "Short"}).json()["id"]
+        clip2 = client.post(
+            f"/api/projects/{pid}/tracks/{tid2}/clips",
+            json={"source": short, "duration_sec": 0.5},
+        ).json()
+        client.patch(f"/api/projects/{pid}/clips/{clip2['id']}", json={"pitch_semitones": 12})
+        unlooped, _ = export()
+        assert float(np.max(np.abs(unlooped[14400:24000]))) < 1e-3
+        client.patch(f"/api/projects/{pid}/clips/{clip2['id']}", json={"loop": True})
+        looped, _ = export()
+        assert float(np.max(np.abs(looped[14400:24000]))) > 0.05
+
+
+def test_studio_duplicate_project(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Original", "bpm": 96}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={"name": "Audio"}).json()["id"]
+        midi_tid = client.post(
+            f"/api/projects/{pid}/tracks", json={"name": "Keys", "kind": "midi"}
+        ).json()["id"]
+
+        source = _write_asset(out_dir, pid, "dup.wav", np.full((24000, 2), 0.4, dtype=np.float32))
+        clip = client.post(
+            f"/api/projects/{pid}/tracks/{tid}/clips",
+            json={"source": source, "duration_sec": 0.5},
+        ).json()
+        client.patch(
+            f"/api/projects/{pid}/clips/{clip['id']}",
+            json={"loop": True, "reverse": True, "pitch_semitones": 7},
+        )
+        effects = [{"id": "fx", "type": "delay", "enabled": True, "params": {"time": 0.2}}]
+        automation = {"volume": [{"t": 0.0, "v": 0.5}], "pan": [{"t": 0.0, "v": 0.25}]}
+        notes = [{"id": "n1", "midi": 62, "start": 0.0, "duration": 0.5, "velocity": 0.9}]
+        synth = {"waveform": "square", "gain": 0.4}
+        client.patch(
+            f"/api/projects/{pid}/tracks/{tid}",
+            json={"effects": effects, "automation": automation},
+        )
+        client.patch(
+            f"/api/projects/{pid}/tracks/{midi_tid}",
+            json={"notes": notes, "synth": synth},
+        )
+
+        res = client.post(f"/api/projects/{pid}/duplicate", json={"name": "Copy"})
+        assert res.status_code == 201, res.text
+        dup = res.json()
+        new_id = dup["id"]
+        assert new_id != pid
+        assert dup["name"] == "Copy"
+        assert dup["bpm"] == 96.0
+        assert len(dup["tracks"]) == 2
+        by_name = {track["name"]: track for track in dup["tracks"]}
+        assert by_name["Audio"]["effects"] == effects
+        assert by_name["Audio"]["automation"] == automation
+        assert by_name["Keys"]["notes"] == notes
+        assert by_name["Keys"]["synth"] == synth
+        dup_clip = by_name["Audio"]["clips"][0]
+        assert dup_clip["loop"] is True
+        assert dup_clip["reverse"] is True
+        assert dup_clip["pitch_semitones"] == 7.0
+        assert dup_clip["source"].startswith(f"outputs/project_assets/{new_id}/")
+        assert (out_dir / "project_assets" / new_id / Path(dup_clip["source"]).name).is_file()
+
+        # Independence: editing/deleting the copy leaves the original intact.
+        client.patch(
+            f"/api/projects/{new_id}/tracks/{by_name['Keys']['id']}", json={"notes": []}
+        )
+        assert client.delete(f"/api/projects/{new_id}").status_code == 200
+        original = client.get(f"/api/projects/{pid}").json()
+        original_by_name = {track["name"]: track for track in original["tracks"]}
+        assert original_by_name["Keys"]["notes"] == notes
+        assert original_by_name["Audio"]["clips"][0]["source"] == source
+        assert (out_dir / "project_assets" / pid / Path(source).name).is_file()
+        assert not (out_dir / "project_assets" / new_id).exists()
+
+
+def test_studio_automation_lane_merge(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Merge"}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={"name": "T"}).json()["id"]
+        client.patch(
+            f"/api/projects/{pid}/tracks/{tid}",
+            json={"automation": {"volume": [{"t": 0.0, "v": 1.2}], "pan": [{"t": 0.0, "v": -0.5}]}},
+        )
+
+        merged = client.patch(
+            f"/api/projects/{pid}/tracks/{tid}",
+            json={"automation": {"volume": [{"t": 1.0, "v": 0.8}]}},
+        ).json()
+        assert merged["automation"]["volume"] == [{"t": 1.0, "v": 0.8}]
+        assert merged["automation"]["pan"] == [{"t": 0.0, "v": -0.5}]
+
+        merged2 = client.patch(
+            f"/api/projects/{pid}/tracks/{tid}",
+            json={"automation": {"pan": [{"t": 0.0, "v": 0.5}]}},
+        ).json()
+        assert merged2["automation"]["volume"] == [{"t": 1.0, "v": 0.8}]
+        assert merged2["automation"]["pan"] == [{"t": 0.0, "v": 0.5}]
+
+        # An explicit empty list still clears that lane.
+        cleared = client.patch(
+            f"/api/projects/{pid}/tracks/{tid}",
+            json={"automation": {"volume": []}},
+        ).json()
+        assert cleared["automation"]["volume"] == []
+        assert cleared["automation"]["pan"] == [{"t": 0.0, "v": 0.5}]
+
+
+def test_studio_midi_upload_cap(tmp_path: Path, monkeypatch):
+    import backend.routes.studio as studio_route
+
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={}).json()["id"]
+        tid = client.post(
+            f"/api/projects/{pid}/tracks", json={"kind": "midi"}
+        ).json()["id"]
+        monkeypatch.setattr(studio_route, "MAX_MIDI_FILE_BYTES", 16)
+        res = client.post(
+            f"/api/projects/{pid}/tracks/{tid}/import-midi",
+            files={"file": ("big.mid", b"MThd" + b"\x00" * 32, "audio/midi")},
+        )
+        assert res.status_code == 400
+        assert "too large" in res.json()["detail"].lower()
 
 
 

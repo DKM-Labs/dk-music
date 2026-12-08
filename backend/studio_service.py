@@ -181,6 +181,36 @@ def delete_project_assets(outputs_dir: Path, project_id: str) -> bool:
     return False
 
 
+def copy_project_assets(
+    outputs_dir: Path,
+    source_project_id: str,
+    target_project_id: str,
+) -> dict[str, str]:
+    """Copy one project's asset files into another project's asset dir.
+
+    Returns a mapping of old clip source -> new clip source. Both directories
+    are containment-checked against the assets root.
+    """
+    root = assets_root(outputs_dir).resolve()
+    src_dir = project_assets_dir(outputs_dir, source_project_id).resolve()
+    dst_dir = project_assets_dir(outputs_dir, target_project_id).resolve()
+    for candidate in (src_dir, dst_dir):
+        if candidate == root or root not in candidate.parents:
+            raise ValueError("Refusing to access outside the project assets directory.")
+    mapping: dict[str, str] = {}
+    if not src_dir.is_dir():
+        return mapping
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for path in sorted(src_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        target = dst_dir / path.relative_to(src_dir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        mapping[source_for_path(outputs_dir, path)] = source_for_path(outputs_dir, target)
+    return mapping
+
+
 def probe_audio(path: Path) -> dict[str, Any]:
     info = sf.info(str(path))
     return {
@@ -212,6 +242,20 @@ def _resample(data: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     n_out = max(1, int(round(data.shape[0] * dst_sr / src_sr)))
     x_old = np.arange(data.shape[0], dtype=np.float64)
     x_new = np.arange(n_out, dtype=np.float64) * (src_sr / dst_sr)
+    out = np.empty((n_out, data.shape[1]), dtype=np.float64)
+    for ch in range(data.shape[1]):
+        out[:, ch] = np.interp(x_new, x_old, data[:, ch])
+    return out
+
+
+def _resample_to(data: np.ndarray, n_out: int) -> np.ndarray:
+    """Linear resample to exactly ``n_out`` samples (used for pitch playback)."""
+    if n_out <= 0 or data.shape[0] == 0:
+        return data[:0]
+    if data.shape[0] == n_out:
+        return data
+    x_old = np.arange(data.shape[0], dtype=np.float64)
+    x_new = np.linspace(0.0, data.shape[0] - 1, n_out) if n_out > 1 else np.zeros(1)
     out = np.empty((n_out, data.shape[1]), dtype=np.float64)
     for ch in range(data.shape[1]):
         out[:, ch] = np.interp(x_new, x_old, data[:, ch])
@@ -549,12 +593,22 @@ def _render_track(
         data, src_sr = _read_stereo(path)
         offset = max(0.0, _finite("offset_sec", clip.get("offset_sec") or 0.0))
         clip_duration = max(0.0, _finite("duration_sec", clip.get("duration_sec") or 0.0))
+        pitch = max(
+            -24.0,
+            min(24.0, _finite("pitch_semitones", clip.get("pitch_semitones") or 0.0)),
+        )
+        rate = 2.0 ** (pitch / 12.0)
         off_i = int(round(offset * src_sr))
         dur_i = int(round(clip_duration * src_sr))
-        segment = data[off_i:off_i + dur_i]
+        # The clip consumes the source `rate` times faster, then is played back
+        # at 1/rate so it still spans duration_sec. Clamp to available source.
+        consume = max(1, int(round(dur_i * rate)))
+        segment = data[off_i:off_i + consume]
         if segment.shape[0] == 0:
             continue
-        # reverse first, then loop-tile the (possibly reversed) slice.
+        target_len = min(dur_i, max(1, int(round(segment.shape[0] / rate))))
+        segment = _resample_to(segment, target_len)
+        # Transform order: pitch playback, then reverse, then loop tiling.
         if bool(clip.get("reverse")):
             segment = segment[::-1]
         if bool(clip.get("loop")) and segment.shape[0] < dur_i:
