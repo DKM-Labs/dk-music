@@ -8,9 +8,11 @@ import {
 import {
   clipSourceUrl,
   projectEnd,
+  type AutomationPoint,
   type Project,
   type ProjectClip,
   type ProjectTrack,
+  type TrackAutomation,
 } from "../types/project";
 
 /** Lightweight mix snapshot so live mixer changes can reach sounding voices. */
@@ -23,6 +25,7 @@ export interface MixSnapshot {
     muted: boolean;
     soloed: boolean;
     effects?: EffectConfig[];
+    automation?: TrackAutomation;
   }>;
 }
 
@@ -60,14 +63,63 @@ function effectsKey(effects: EffectConfig[] | undefined): string {
   return JSON.stringify(effects ?? []);
 }
 
+/** Envelope value at time `t`, linearly interpolated between sorted points. */
+function automationValueAt(
+  points: AutomationPoint[],
+  t: number,
+  fallback: number,
+): number {
+  if (points.length === 0) return fallback;
+  if (t <= points[0].t) return points[0].v;
+  for (let i = 1; i < points.length; i++) {
+    const prev = points[i - 1];
+    const next = points[i];
+    if (t <= next.t) {
+      const span = next.t - prev.t;
+      return span <= 0 ? next.v : prev.v + (next.v - prev.v) * ((t - prev.t) / span);
+    }
+  }
+  return points[points.length - 1].v;
+}
+
+/**
+ * Schedule an automation envelope on an AudioParam from `fromSec` (project
+ * time), starting at `when` (context time). Only points inside the audible
+ * window are scheduled.
+ */
+function scheduleAutomation(
+  param: AudioParam,
+  points: AutomationPoint[],
+  fromSec: number,
+  when: number,
+  durationSec: number,
+  fallback: number,
+  min: number,
+  max: number,
+): void {
+  const sorted = [...points].sort((a, b) => a.t - b.t);
+  param.cancelScheduledValues(when);
+  param.setValueAtTime(
+    clamp(automationValueAt(sorted, fromSec, fallback), min, max),
+    when,
+  );
+  for (const point of sorted) {
+    if (point.t <= fromSec) continue;
+    if (point.t > fromSec + durationSec + 1e-6) break;
+    param.linearRampToValueAtTime(clamp(point.v, min, max), when + (point.t - fromSec));
+  }
+}
+
 /** Coerce the backend's loose synth record into typed synth settings. */
 function synthSettingsFrom(raw: Record<string, number | string> | undefined): SynthSettings {
   const source = raw ?? {};
   const waveformRaw = source.waveform;
-  const waveform =
-    typeof waveformRaw === "string" && WAVEFORMS.includes(waveformRaw as OscillatorType)
-      ? (waveformRaw as OscillatorType)
-      : DEFAULT_SYNTH_SETTINGS.waveform;
+  const normalizedWaveform =
+    typeof waveformRaw === "string" ? waveformRaw.trim().toLowerCase() : "";
+  // The backend lowercases/lrstrips waveform names, so "Triangle" is valid.
+  const waveform = WAVEFORMS.includes(normalizedWaveform as OscillatorType)
+    ? (normalizedWaveform as OscillatorType)
+    : DEFAULT_SYNTH_SETTINGS.waveform;
   const numeric = (key: "attack" | "decay" | "sustain" | "release" | "gain", fallback: number) => {
     const value = source[key];
     const parsed = typeof value === "number" ? value : Number(value);
@@ -136,6 +188,8 @@ export class AudioEngine {
   private chains = new Map<string, ChainEntry>();
   private bufferCache = new Map<string, Promise<AudioBuffer>>();
   private midiCache = new Map<string, Promise<AudioBuffer>>();
+  private transformedCache = new Map<string, Promise<AudioBuffer>>();
+  private analyser: AnalyserNode | null = null;
   private endTimer: number | null = null;
   private onEnded: (() => void) | null = null;
   private playing = false;
@@ -166,6 +220,21 @@ export class AudioEngine {
     return this.ctx;
   }
 
+  /** Analyser tapped off the master bus (created lazily, routed in-line). */
+  getAnalyser(): AnalyserNode | null {
+    if (!this.ctx || !this.master) return null;
+    if (!this.analyser) {
+      const analyser = this.ctx.createAnalyser();
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = 0.5;
+      this.master.disconnect();
+      this.master.connect(analyser);
+      analyser.connect(this.ctx.destination);
+      this.analyser = analyser;
+    }
+    return this.analyser;
+  }
+
   /** Fetch + decode a clip source, cached by source path. */
   decode(source: string): Promise<AudioBuffer> {
     const cached = this.bufferCache.get(source);
@@ -184,6 +253,64 @@ export class AudioEngine {
     });
     this.bufferCache.set(source, pending);
     return pending;
+  }
+
+  /**
+   * Playable buffer for a clip. Plain clips use the decoded source directly;
+   * looped/reversed clips get a precomputed transformed buffer cached by
+   * source + loop + reverse + duration (+ offset, which also shapes it).
+   */
+  private getClipBuffer(clip: ProjectClip): Promise<AudioBuffer> {
+    if (!clip.loop && !clip.reverse) return this.decode(clip.source);
+
+    const key = [
+      clip.source,
+      clip.loop ? "loop" : "once",
+      clip.reverse ? "rev" : "fwd",
+      round4(clip.duration_sec),
+      round4(clip.offset_sec),
+    ].join(":");
+    const cached = this.transformedCache.get(key);
+    if (cached) return cached;
+
+    const pending = (async () => {
+      const source = await this.decode(clip.source);
+      return this.transformClipBuffer(source, clip);
+    })();
+    pending.catch(() => {
+      this.transformedCache.delete(key);
+    });
+    this.transformedCache.set(key, pending);
+    if (this.transformedCache.size > 32) {
+      const oldest = this.transformedCache.keys().next().value;
+      if (oldest !== undefined) this.transformedCache.delete(oldest);
+    }
+    return pending;
+  }
+
+  private transformClipBuffer(source: AudioBuffer, clip: ProjectClip): AudioBuffer {
+    const ctx = this.ensureContext();
+    const rate = source.sampleRate;
+    const total = Math.max(1, Math.round(clip.duration_sec * rate));
+    const out = ctx.createBuffer(source.numberOfChannels, total, rate);
+    const offset = Math.max(0, Math.min(source.length, Math.round(clip.offset_sec * rate)));
+    const available = Math.max(0, source.length - offset);
+    if (available === 0) return out;
+
+    // Match the backend: the loop unit is the (possibly truncated) source
+    // slice from the clip offset; reverse that slice, then tile it.
+    const period = Math.min(available, total);
+    const fill = clip.loop ? total : period;
+    for (let channel = 0; channel < source.numberOfChannels; channel++) {
+      const src = source.getChannelData(channel);
+      const dst = out.getChannelData(channel);
+      for (let i = 0; i < fill; i++) {
+        const within = clip.loop ? i % period : i;
+        const index = offset + (clip.reverse ? period - 1 - within : within);
+        dst[i] = index >= 0 && index < src.length ? src[index] : 0;
+      }
+    }
+    return out;
   }
 
   /** Render a MIDI track's notes, cached by a hash of notes + synth settings. */
@@ -259,6 +386,8 @@ export class AudioEngine {
     fadeOut: number;
     trackGain: number;
     pan: number;
+    volumePoints: AutomationPoint[];
+    panPoints: AutomationPoint[];
   }): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -276,6 +405,8 @@ export class AudioEngine {
       fadeOut,
       trackGain,
       pan,
+      volumePoints,
+      panPoints,
     } = params;
 
     const segmentEnd = timelineStart + timelineDuration;
@@ -306,9 +437,26 @@ export class AudioEngine {
     }
 
     const perTrackGain = ctx.createGain();
-    perTrackGain.gain.value = trackGain;
     const panner = ctx.createStereoPanner();
-    panner.pan.value = pan;
+    if (volumePoints.length > 0) {
+      scheduleAutomation(
+        perTrackGain.gain,
+        volumePoints,
+        effectiveStart,
+        when,
+        playDur,
+        trackGain,
+        0,
+        2,
+      );
+    } else {
+      perTrackGain.gain.value = trackGain;
+    }
+    if (panPoints.length > 0) {
+      scheduleAutomation(panner.pan, panPoints, effectiveStart, when, playDur, pan, -1, 1);
+    } else {
+      panner.pan.value = pan;
+    }
 
     source.connect(clipGain);
     clipGain.connect(perTrackGain);
@@ -345,36 +493,19 @@ export class AudioEngine {
     }
 
     const anySolo = project.tracks.some((track) => track.soloed && !track.muted);
-    const audioPending: Array<{
-      trackId: string;
-      trackGain: number;
-      pan: number;
-      effects: EffectConfig[];
-      clip: ProjectClip;
-    }> = [];
-    const midiPending: Array<{
-      trackId: string;
-      trackGain: number;
-      pan: number;
-      effects: EffectConfig[];
-      track: ProjectTrack;
-    }> = [];
+    const audioPending: Array<{ track: ProjectTrack; clip: ProjectClip }> = [];
+    const midiPending: Array<{ track: ProjectTrack }> = [];
 
     for (const track of project.tracks) {
       if (track.muted || (anySolo && !track.soloed)) continue;
-      const trackGain = clamp(track.volume, 0, 2);
-      const pan = clamp(track.pan, -1, 1);
-      const effects = track.effects ?? [];
       if (track.kind === "midi") {
-        if ((track.notes ?? []).length > 0) {
-          midiPending.push({ trackId: track.id, trackGain, pan, effects, track });
-        }
+        if ((track.notes ?? []).length > 0) midiPending.push({ track });
         continue;
       }
       for (const clip of track.clips) {
         if (clip.duration_sec <= 0) continue;
         if (clip.start_sec + clip.duration_sec <= fromSec) continue;
-        audioPending.push({ trackId: track.id, trackGain, pan, effects, clip });
+        audioPending.push({ track, clip });
       }
     }
 
@@ -382,7 +513,7 @@ export class AudioEngine {
     const audioBuffers = await Promise.all(
       audioPending.map(async ({ clip }) => {
         try {
-          return await this.decode(clip.source);
+          return await this.getClipBuffer(clip);
         } catch (e) {
           errors.push(e instanceof Error ? e.message : String(e));
           return null;
@@ -419,32 +550,35 @@ export class AudioEngine {
       ctx.currentTime,
     );
 
-    audioPending.forEach(({ trackId, trackGain, pan, effects, clip }, index) => {
+    audioPending.forEach(({ track, clip }, index) => {
       const buffer = audioBuffers[index];
       if (!buffer) return;
-      const destination = this.getChain(trackId, effects, ctx, master);
+      const destination = this.getChain(track.id, track.effects, ctx, master);
+      const transformed = Boolean(clip.loop || clip.reverse);
       this.scheduleSegment({
         buffer,
         timelineStart: clip.start_sec,
         timelineDuration: clip.duration_sec,
-        sourceOffset: clip.offset_sec,
+        sourceOffset: transformed ? 0 : clip.offset_sec,
         fromSec,
         startAt,
         destination,
-        trackId,
+        trackId: track.id,
         gain: clip.gain,
         fadeIn: clip.fade_in,
         fadeOut: clip.fade_out,
-        trackGain,
-        pan,
+        trackGain: clamp(track.volume, 0, 2),
+        pan: clamp(track.pan, -1, 1),
+        volumePoints: track.automation?.volume ?? [],
+        panPoints: track.automation?.pan ?? [],
       });
     });
 
     const endSec = projectEnd(project);
-    midiPending.forEach(({ trackId, trackGain, pan, effects }, index) => {
+    midiPending.forEach(({ track }, index) => {
       const buffer = midiBuffers[index];
       if (!buffer) return;
-      const destination = this.getChain(trackId, effects, ctx, master);
+      const destination = this.getChain(track.id, track.effects, ctx, master);
       this.scheduleSegment({
         buffer,
         timelineStart: 0,
@@ -453,12 +587,14 @@ export class AudioEngine {
         fromSec,
         startAt,
         destination,
-        trackId,
+        trackId: track.id,
         gain: 1,
         fadeIn: 0,
         fadeOut: 0,
-        trackGain,
-        pan,
+        trackGain: clamp(track.volume, 0, 2),
+        pan: clamp(track.pan, -1, 1),
+        volumePoints: track.automation?.volume ?? [],
+        panPoints: track.automation?.pan ?? [],
       });
     });
 
@@ -524,12 +660,48 @@ export class AudioEngine {
     }
     const anySolo = mix.tracks.some((track) => track.soloed && !track.muted);
     const byId = new Map(mix.tracks.map((track) => [track.id, track]));
+    const projectNow = this.currentTime;
     for (const voice of this.voices) {
       const track = byId.get(voice.trackId);
       if (!track) continue;
-      const gain = track.muted || (anySolo && !track.soloed) ? 0 : clamp(track.volume, 0, 2);
-      voice.trackGain.gain.setTargetAtTime(gain, now, 0.02);
-      voice.panner.pan.setTargetAtTime(clamp(track.pan, -1, 1), now, 0.02);
+      const silenced = track.muted || (anySolo && !track.soloed);
+      const volumePoints = track.automation?.volume ?? [];
+      const panPoints = track.automation?.pan ?? [];
+
+      if (silenced) {
+        voice.trackGain.gain.cancelScheduledValues(now);
+        voice.trackGain.gain.setTargetAtTime(0, now, 0.02);
+      } else if (volumePoints.length > 0) {
+        scheduleAutomation(
+          voice.trackGain.gain,
+          volumePoints,
+          projectNow,
+          now,
+          Number.POSITIVE_INFINITY,
+          track.volume,
+          0,
+          2,
+        );
+      } else {
+        voice.trackGain.gain.cancelScheduledValues(now);
+        voice.trackGain.gain.setTargetAtTime(clamp(track.volume, 0, 2), now, 0.02);
+      }
+
+      if (panPoints.length > 0) {
+        scheduleAutomation(
+          voice.panner.pan,
+          panPoints,
+          projectNow,
+          now,
+          Number.POSITIVE_INFINITY,
+          track.pan,
+          -1,
+          1,
+        );
+      } else {
+        voice.panner.pan.cancelScheduledValues(now);
+        voice.panner.pan.setTargetAtTime(clamp(track.pan, -1, 1), now, 0.02);
+      }
     }
     if (master) {
       for (const track of mix.tracks) {
@@ -560,5 +732,7 @@ export class AudioEngine {
     }
     this.bufferCache.clear();
     this.midiCache.clear();
+    this.transformedCache.clear();
+    this.analyser = null;
   }
 }

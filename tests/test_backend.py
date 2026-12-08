@@ -1844,6 +1844,22 @@ def test_studio_track_columns_migration(tmp_path: Path):
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE project_clips (
+            id TEXT PRIMARY KEY,
+            track_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            start_sec REAL NOT NULL DEFAULT 0,
+            offset_sec REAL NOT NULL DEFAULT 0,
+            duration_sec REAL NOT NULL,
+            gain REAL DEFAULT 1.0,
+            fade_in REAL DEFAULT 0,
+            fade_out REAL DEFAULT 0,
+            created_at REAL NOT NULL
+        )
+        """
+    )
     conn.commit()
     conn.close()
 
@@ -1854,8 +1870,10 @@ def test_studio_track_columns_migration(tmp_path: Path):
     db.init_db(db_path=db_path, outputs_dir=out_dir)
 
     with db.get_conn(db_path) as migrated:
-        columns = {row["name"] for row in migrated.execute("PRAGMA table_info(project_tracks)")}
-    assert {"effects_json", "notes_json", "synth_json"} <= columns
+        track_columns = {row["name"] for row in migrated.execute("PRAGMA table_info(project_tracks)")}
+        clip_columns = {row["name"] for row in migrated.execute("PRAGMA table_info(project_clips)")}
+    assert {"effects_json", "notes_json", "synth_json", "automation_json"} <= track_columns
+    assert {"loop", "reverse"} <= clip_columns
 
 
 def test_studio_track_midi_effects_roundtrip_and_validation(tmp_path: Path):
@@ -2100,6 +2118,250 @@ def test_studio_split_stems_endpoint(tmp_path: Path):
             ):
                 break
             time.sleep(0.05)
+
+
+def test_studio_automation_roundtrip_validation_and_mixdown(tmp_path: Path):
+    import json
+
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Automation"}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={"name": "Auto"}).json()["id"]
+
+        track = client.get(f"/api/projects/{pid}").json()["tracks"][0]
+        assert track["automation"] == {"volume": [], "pan": []}
+
+        automation = {
+            "volume": [{"t": 0.0, "v": 0.5}, {"t": 2.0, "v": 1.5}],
+            "pan": [{"t": 0.0, "v": -1.0}, {"t": 1.0, "v": 1.0}],
+        }
+        res = client.patch(f"/api/projects/{pid}/tracks/{tid}", json={"automation": automation})
+        assert res.status_code == 200, res.text
+        assert res.json()["automation"] == automation
+        detail = client.get(f"/api/projects/{pid}").json()
+        assert detail["tracks"][0]["automation"] == automation
+        # Automation never extends project duration.
+        assert detail["duration"] == 0.0
+        late = {"volume": [{"t": 100.0, "v": 1.0}]}
+        client.patch(f"/api/projects/{pid}/tracks/{tid}", json={"automation": late})
+        assert client.get(f"/api/projects/{pid}").json()["duration"] == 0.0
+
+        def raw(payload: dict):
+            return client.request(
+                "patch",
+                f"/api/projects/{pid}/tracks/{tid}",
+                content=json.dumps(payload, allow_nan=True),
+                headers={"Content-Type": "application/json"},
+            )
+
+        bad_automation = [
+            {"volume": [{"t": 1.0, "v": 1.0}, {"t": 0.5, "v": 1.0}]},
+            {"volume": [{"t": -1.0, "v": 1.0}]},
+            {"volume": [{"t": 0.0, "v": 3.0}]},
+            {"pan": [{"t": 0.0, "v": 2.0}]},
+            {"volume": [{"t": float("nan"), "v": 1.0}]},
+            {"volume": [{"t": 0.0, "v": float("inf")}]},
+            {"volume": [{"t": float(i), "v": 1.0} for i in range(501)]},
+            {"tempo": [{"t": 0.0, "v": 1.0}]},
+            {"volume": "loud"},
+            {"volume": [1, 2]},
+        ]
+        for payload in bad_automation:
+            res = raw({"automation": payload})
+            assert res.status_code == 400, (payload, res.status_code, res.text)
+
+        # The envelope is applied per sample during mixdown.
+        source = _write_asset(out_dir, pid, "auto.wav", np.full((96000, 2), 1.0, dtype=np.float32))
+        client.patch(
+            f"/api/projects/{pid}/tracks/{tid}",
+            json={"automation": {"volume": [{"t": 0.0, "v": 0.0}, {"t": 2.0, "v": 1.0}]}},
+        )
+        client.post(
+            f"/api/projects/{pid}/tracks/{tid}/clips",
+            json={"source": source, "duration_sec": 2.0},
+        )
+        exported = client.post(f"/api/projects/{pid}/export", json={}).json()
+        data, _ = sf.read(str(out_dir / exported["filename"]), always_2d=True)
+        assert abs(float(data[24000, 0]) - 0.25) < 0.01
+        assert abs(float(data[72000, 0]) - 0.75) < 0.01
+
+        # Mute still wins over automation.
+        client.patch(f"/api/projects/{pid}/tracks/{tid}", json={"muted": True})
+        muted = client.post(f"/api/projects/{pid}/export", json={}).json()
+        muted_data, _ = sf.read(str(out_dir / muted["filename"]), always_2d=True)
+        assert float(np.max(np.abs(muted_data))) < 1e-3
+
+
+def test_studio_clip_loop_and_reverse(tmp_path: Path):
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Transforms"}).json()["id"]
+        tid = client.post(f"/api/projects/{pid}/tracks", json={"name": "T"}).json()["id"]
+        ramp = np.linspace(0.1, 0.9, 12000, dtype=np.float32)
+        source = _write_asset(out_dir, pid, "ramp.wav", np.column_stack([ramp, ramp]))
+        clip = client.post(
+            f"/api/projects/{pid}/tracks/{tid}/clips",
+            json={"source": source, "duration_sec": 0.5},
+        ).json()
+        assert clip["loop"] is False
+        assert clip["reverse"] is False
+
+        def export() -> np.ndarray:
+            res = client.post(f"/api/projects/{pid}/export", json={})
+            assert res.status_code == 200, res.text
+            data, _ = sf.read(str(out_dir / res.json()["filename"]), always_2d=True)
+            return data[:, 0]
+
+        plain = export()
+        assert abs(float(plain[2400]) - 0.26) < 0.02
+        assert abs(float(plain[14400])) < 1e-3  # 0.25s source, 0.5s clip: second half silent
+
+        patched = client.patch(f"/api/projects/{pid}/clips/{clip['id']}", json={"loop": True}).json()
+        assert patched["loop"] is True
+        looped = export()
+        assert abs(float(looped[2400]) - 0.26) < 0.02
+        assert abs(float(looped[14400]) - 0.26) < 0.02  # second tile repeats the slice
+
+        client.patch(f"/api/projects/{pid}/clips/{clip['id']}", json={"reverse": True})
+        reversed_data = export()
+        assert float(reversed_data[0]) > 0.85  # reversed ramp starts at its loudest
+        assert float(reversed_data[11900]) < 0.15  # first tile ends at its quietest
+        assert float(reversed_data[12000]) > 0.85  # looped tile restarts loud
+
+        detail_clip = client.get(f"/api/projects/{pid}").json()["tracks"][0]["clips"][0]
+        assert detail_clip["loop"] is True
+        assert detail_clip["reverse"] is True
+
+
+def test_studio_export_stems_mode(tmp_path: Path):
+    import io
+    import zipfile
+
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "Stems"}).json()["id"]
+        audio_id = client.post(f"/api/projects/{pid}/tracks", json={"name": "One"}).json()["id"]
+        midi_id = client.post(
+            f"/api/projects/{pid}/tracks", json={"name": "Two", "kind": "midi"}
+        ).json()["id"]
+        source = _write_asset(out_dir, pid, "one.wav", np.full((24000, 2), 0.5, dtype=np.float32))
+        client.post(
+            f"/api/projects/{pid}/tracks/{audio_id}/clips",
+            json={"source": source, "duration_sec": 0.5},
+        )
+        client.patch(
+            f"/api/projects/{pid}/tracks/{midi_id}",
+            json={"notes": [{"id": "n", "midi": 69, "start": 0.0, "duration": 0.25, "velocity": 1.0}]},
+        )
+        # Master gain must not be baked into stems.
+        client.patch(f"/api/projects/{pid}", json={"master_gain": 0.5})
+
+        res = client.post(f"/api/projects/{pid}/export", json={"mode": "stems"})
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["mode"] == "stems"
+        assert body["filename"].endswith("_stems.zip")
+        assert body["url"] == f"/outputs/{body['filename']}"
+        assert body["files"] == ["01_One.wav", "02_Two.wav"]
+        assert abs(body["duration"] - 0.5) < 1e-6
+
+        with zipfile.ZipFile(out_dir / body["filename"]) as archive:
+            assert archive.namelist() == body["files"]
+            stem_one, sr = sf.read(io.BytesIO(archive.read("01_One.wav")), always_2d=True)
+            stem_two, _ = sf.read(io.BytesIO(archive.read("02_Two.wav")), always_2d=True)
+        assert sr == 48000
+        assert abs(float(stem_one[1000, 0]) - 0.5) < 1e-3  # unmastered (master is 0.5)
+        assert float(np.max(np.abs(stem_two))) > 0.05
+
+        # Muted tracks become silent stems but stay in the archive.
+        client.patch(f"/api/projects/{pid}/tracks/{midi_id}", json={"muted": True})
+        muted = client.post(f"/api/projects/{pid}/export", json={"mode": "stems"}).json()
+        with zipfile.ZipFile(out_dir / muted["filename"]) as archive:
+            muted_two, _ = sf.read(io.BytesIO(archive.read("02_Two.wav")), always_2d=True)
+        assert float(np.max(np.abs(muted_two))) < 1e-3
+
+        # Ranges apply to stems too.
+        ranged = client.post(
+            f"/api/projects/{pid}/export",
+            json={"mode": "stems", "start_sec": 0.25, "end_sec": 0.5},
+        ).json()
+        assert abs(ranged["duration"] - 0.25) < 1e-6
+        with zipfile.ZipFile(out_dir / ranged["filename"]) as archive:
+            ranged_one, _ = sf.read(io.BytesIO(archive.read("01_One.wav")), always_2d=True)
+        assert ranged_one.shape[0] == 12000
+
+        assert client.post(f"/api/projects/{pid}/export", json={"mode": "album"}).status_code == 400
+
+
+def test_studio_midi_file_import_export(tmp_path: Path):
+    from backend.midi_utils import MidiNote, parse_midi_bytes, write_midi_bytes
+
+    app, out_dir = _make_studio_app(tmp_path)
+    with TestClient(app) as client:
+        pid = client.post("/api/projects", json={"name": "MIDI IO", "bpm": 120}).json()["id"]
+        midi_id = client.post(
+            f"/api/projects/{pid}/tracks", json={"name": "Keys", "kind": "midi"}
+        ).json()["id"]
+        audio_id = client.post(
+            f"/api/projects/{pid}/tracks", json={"name": "Audio", "kind": "audio"}
+        ).json()["id"]
+
+        midi_bytes = write_midi_bytes(
+            [
+                [
+                    MidiNote(midi=60, start_sec=0.0, duration_sec=0.5, velocity=0.8),
+                    MidiNote(midi=64, start_sec=0.5, duration_sec=0.25, velocity=0.6),
+                ]
+            ],
+            bpm=120.0,
+        )
+        up = client.post(
+            f"/api/projects/{pid}/tracks/{midi_id}/import-midi",
+            files={"file": ("notes.mid", midi_bytes, "audio/midi")},
+        )
+        assert up.status_code == 200, up.text
+        notes = up.json()["notes"]
+        assert len(notes) == 2
+        assert notes[0]["midi"] == 60
+        assert abs(notes[0]["start"] - 0.0) < 1e-6
+        assert abs(notes[0]["duration"] - 0.5) < 1e-3
+        assert abs(notes[0]["velocity"] - 0.8) < 0.01
+        assert notes[1]["midi"] == 64
+        assert abs(notes[1]["start"] - 0.5) < 1e-3
+        assert all(n["id"] for n in notes)
+
+        # Importing appends to the existing notes.
+        again = client.post(
+            f"/api/projects/{pid}/tracks/{midi_id}/import-midi",
+            files={"file": ("notes.midi", midi_bytes, "audio/midi")},
+        )
+        assert len(again.json()["notes"]) == 4
+
+        exp = client.get(f"/api/projects/{pid}/tracks/{midi_id}/export-midi")
+        assert exp.status_code == 200
+        assert exp.headers["content-type"].startswith("audio/midi")
+        assert "attachment" in exp.headers["content-disposition"]
+        assert "Keys.mid" in exp.headers["content-disposition"]
+        parsed = parse_midi_bytes(exp.content)
+        assert abs(parsed.bpm - 120.0) < 1e-6
+        exported = parsed.tracks[0]
+        assert len(exported) == 4
+        assert {note.midi for note in exported} == {60, 64}
+
+        # Rejections: audio tracks, wrong extension, corrupt payload.
+        assert client.post(
+            f"/api/projects/{pid}/tracks/{audio_id}/import-midi",
+            files={"file": ("x.mid", midi_bytes, "audio/midi")},
+        ).status_code == 400
+        assert client.get(f"/api/projects/{pid}/tracks/{audio_id}/export-midi").status_code == 400
+        assert client.post(
+            f"/api/projects/{pid}/tracks/{midi_id}/import-midi",
+            files={"file": ("x.txt", midi_bytes, "text/plain")},
+        ).status_code == 400
+        assert client.post(
+            f"/api/projects/{pid}/tracks/{midi_id}/import-midi",
+            files={"file": ("x.mid", b"definitely not midi", "audio/midi")},
+        ).status_code == 400
 
 
 

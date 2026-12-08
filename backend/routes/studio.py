@@ -1,12 +1,15 @@
-"""DK Studio project, track, clip, import, mixdown, and stem-split routes."""
+"""DK Studio project, track, clip, import, mixdown, stem-split, and MIDI routes."""
 import json
 import math
+import uuid
+from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel
 
 from backend import db, studio_service
+from backend.midi_utils import MidiNote, parse_midi_bytes, write_midi_bytes
 from backend.stem_split import EXTRACT_ACE_VARIANT, build_stem_payloads, register_stem_split
 
 router = APIRouter(prefix="/api/projects", tags=["studio"])
@@ -18,6 +21,9 @@ MAX_SYNTH_STRING = 256
 MAX_SYNTH_JSON_BYTES = 16 * 1024
 MAX_EFFECTS_JSON_BYTES = 512 * 1024
 MAX_NOTES_JSON_BYTES = 4 * 1024 * 1024
+MAX_AUTOMATION_POINTS = 500
+MAX_MIDI_FILE_BYTES = 5 * 1024 * 1024
+AUTOMATION_LANES = ("volume", "pan")
 DEFAULT_SPLIT_STEMS = ["vocals", "drums", "bass"]
 
 
@@ -48,6 +54,7 @@ class TrackPatchRequest(BaseModel):
     effects: Optional[list[dict[str, Any]]] = None
     notes: Optional[list[dict[str, Any]]] = None
     synth: Optional[dict[str, Any]] = None
+    automation: Optional[dict[str, Any]] = None
 
 
 class ClipCreateRequest(BaseModel):
@@ -68,6 +75,8 @@ class ClipPatchRequest(BaseModel):
     gain: Optional[float] = None
     fade_in: Optional[float] = None
     fade_out: Optional[float] = None
+    loop: Optional[bool] = None
+    reverse: Optional[bool] = None
 
 
 class ImportTrackRequest(BaseModel):
@@ -83,6 +92,7 @@ class SplitStemsRequest(BaseModel):
 class ExportRequest(BaseModel):
     start_sec: Optional[float] = None
     end_sec: Optional[float] = None
+    mode: Optional[str] = None
 
 
 def _db_path(request: Request):
@@ -211,6 +221,53 @@ def _validate_synth(synth: Any) -> None:
                 )
     if len(json.dumps(synth).encode("utf-8")) > MAX_SYNTH_JSON_BYTES:
         raise HTTPException(status_code=400, detail="synth payload is too large.")
+
+
+def _validate_automation(automation: Any) -> dict[str, list[dict[str, float]]]:
+    if not isinstance(automation, dict):
+        raise HTTPException(status_code=400, detail="automation must be an object.")
+    unknown = set(automation) - set(AUTOMATION_LANES)
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported automation lanes: {', '.join(sorted(unknown))}",
+        )
+    normalized: dict[str, list[dict[str, float]]] = {}
+    for lane in AUTOMATION_LANES:
+        points = automation.get(lane)
+        if points is None:
+            points = []
+        if not isinstance(points, list):
+            raise HTTPException(status_code=400, detail=f"automation '{lane}' must be a list.")
+        if len(points) > MAX_AUTOMATION_POINTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"At most {MAX_AUTOMATION_POINTS} automation points are allowed per lane.",
+            )
+        last_t = -1.0
+        clean: list[dict[str, float]] = []
+        for point in points:
+            if not isinstance(point, dict):
+                raise HTTPException(status_code=400, detail="Each automation point must be an object.")
+            t = _finite(point.get("t"), f"automation {lane} t")
+            v = _finite(point.get("v"), f"automation {lane} v")
+            if t < 0:
+                raise HTTPException(status_code=400, detail="Automation time must be >= 0.")
+            if t > studio_service.MAX_TIMELINE_SEC:
+                raise HTTPException(status_code=400, detail="Automation time is too large.")
+            if t <= last_t:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Automation points must be strictly ascending by t.",
+                )
+            last_t = t
+            if lane == "volume" and not 0 <= v <= 2:
+                raise HTTPException(status_code=400, detail="Automation volume must be between 0 and 2.")
+            if lane == "pan" and not -1 <= v <= 1:
+                raise HTTPException(status_code=400, detail="Automation pan must be between -1 and 1.")
+            clean.append({"t": t, "v": v})
+        normalized[lane] = clean
+    return normalized
 
 
 def _validate_clip_numbers(
@@ -377,6 +434,8 @@ def patch_track(project_id: str, track_id: str, req: TrackPatchRequest, request:
         _validate_notes(updates["notes"])
     if "synth" in updates:
         _validate_synth(updates["synth"])
+    if "automation" in updates:
+        updates["automation"] = _validate_automation(updates["automation"])
     return db.update_project_track(project_id, track_id, updates, db_path=_db_path(request))
 
 
@@ -518,6 +577,86 @@ def delete_clip(project_id: str, clip_id: str, request: Request):
     return {"deleted": True, "id": clip_id}
 
 
+@router.post("/{project_id}/tracks/{track_id}/import-midi")
+async def import_midi(
+    project_id: str,
+    track_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+):
+    _require_project(project_id, request)
+    track = db.get_project_track(project_id, track_id, db_path=_db_path(request))
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found.")
+    if str(track.get("kind") or "audio") != "midi":
+        raise HTTPException(status_code=400, detail="MIDI files can only be imported into a MIDI track.")
+    if Path(file.filename or "").suffix.lower() not in (".mid", ".midi"):
+        raise HTTPException(status_code=400, detail="Only .mid or .midi files are supported.")
+
+    payload = await file.read()
+    if len(payload) > MAX_MIDI_FILE_BYTES:
+        raise HTTPException(status_code=400, detail="MIDI file is too large (max 5 MB).")
+    try:
+        parsed = parse_midi_bytes(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    imported: list[dict[str, Any]] = []
+    for midi_track in parsed.tracks:
+        for note in midi_track:
+            imported.append(
+                {
+                    "id": f"midi-{uuid.uuid4().hex[:10]}",
+                    "midi": int(note.midi),
+                    "start": round(float(note.start_sec), 6),
+                    "duration": round(float(note.duration_sec), 6),
+                    "velocity": round(float(note.velocity), 6),
+                }
+            )
+    combined = list(track.get("notes") or []) + imported
+    _validate_notes(combined)
+    return db.update_project_track(
+        project_id, track_id, {"notes": combined}, db_path=_db_path(request)
+    )
+
+
+@router.get("/{project_id}/tracks/{track_id}/export-midi")
+def export_midi(project_id: str, track_id: str, request: Request):
+    project = _require_project(project_id, request)
+    track = db.get_project_track(project_id, track_id, db_path=_db_path(request))
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found.")
+    if str(track.get("kind") or "audio") != "midi":
+        raise HTTPException(status_code=400, detail="Only MIDI tracks can be exported as MIDI.")
+
+    notes: list[MidiNote] = []
+    for note in track.get("notes") or []:
+        if not isinstance(note, dict):
+            continue
+        try:
+            notes.append(
+                MidiNote(
+                    midi=max(0, min(127, int(note.get("midi", 60)))),
+                    start_sec=max(0.0, float(note.get("start", 0.0))),
+                    duration_sec=max(0.0, float(note.get("duration", 0.0))),
+                    velocity=max(0.0, min(1.0, float(note.get("velocity", 0.8)))),
+                )
+            )
+        except (TypeError, ValueError):
+            continue
+
+    content = write_midi_bytes([notes], bpm=float(project.get("bpm") or 120.0))
+    stem = "".join(
+        c if c.isascii() and (c.isalnum() or c in "._-") else "_"
+        for c in str(track.get("name") or "track")
+    ).strip("._") or "track"
+    return Response(
+        content=content,
+        media_type="audio/midi",
+        headers={"Content-Disposition": f'attachment; filename="{stem}.mid"'},
+    )
+
+
 @router.post("/{project_id}/import-track")
 def import_track(project_id: str, req: ImportTrackRequest, request: Request):
     _require_project(project_id, request)
@@ -562,6 +701,9 @@ def export_project(project_id: str, request: Request, req: Optional[ExportReques
     project = _require_project(project_id, request)
     start = None if req is None or req.start_sec is None else _finite(req.start_sec, "start_sec")
     end = None if req is None or req.end_sec is None else _finite(req.end_sec, "end_sec")
+    mode = "mix" if req is None or req.mode is None else req.mode.strip().lower()
+    if mode not in ("mix", "stems"):
+        raise HTTPException(status_code=400, detail="mode must be 'mix' or 'stems'.")
     if start is not None and not 0 <= start <= studio_service.MAX_TIMELINE_SEC:
         raise HTTPException(status_code=400, detail="start_sec is out of range.")
     if end is not None and not 0 < end <= studio_service.MAX_TIMELINE_SEC:
@@ -572,6 +714,13 @@ def export_project(project_id: str, request: Request, req: Optional[ExportReques
             detail=f"Export range must be at most {studio_service.MAX_EXPORT_SECONDS:.0f} seconds.",
         )
     try:
+        if mode == "stems":
+            return studio_service.render_stems(
+                project,
+                _outputs_dir(request),
+                start_sec=start,
+                end_sec=end,
+            )
         return studio_service.mixdown(
             project,
             _outputs_dir(request),

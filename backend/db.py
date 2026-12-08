@@ -134,6 +134,7 @@ def init_db(db_path: Path = DB_PATH, outputs_dir: Path = OUTPUT_DIR) -> None:
                 effects_json TEXT DEFAULT '[]',
                 notes_json TEXT DEFAULT '[]',
                 synth_json TEXT DEFAULT '{}',
+                automation_json TEXT DEFAULT '{}',
                 created_at REAL NOT NULL
             );
 
@@ -147,6 +148,8 @@ def init_db(db_path: Path = DB_PATH, outputs_dir: Path = OUTPUT_DIR) -> None:
                 gain REAL DEFAULT 1.0,
                 fade_in REAL DEFAULT 0,
                 fade_out REAL DEFAULT 0,
+                loop INTEGER DEFAULT 0,
+                reverse INTEGER DEFAULT 0,
                 created_at REAL NOT NULL
             );
             """
@@ -160,6 +163,15 @@ def init_db(db_path: Path = DB_PATH, outputs_dir: Path = OUTPUT_DIR) -> None:
                 "effects_json": "TEXT DEFAULT '[]'",
                 "notes_json": "TEXT DEFAULT '[]'",
                 "synth_json": "TEXT DEFAULT '{}'",
+                "automation_json": "TEXT DEFAULT '{}'",
+            },
+        )
+        _ensure_columns(
+            conn,
+            "project_clips",
+            {
+                "loop": "INTEGER DEFAULT 0",
+                "reverse": "INTEGER DEFAULT 0",
             },
         )
 
@@ -553,6 +565,13 @@ def _row_to_project_track(row: sqlite3.Row) -> dict[str, Any]:
     d["effects"] = _json_or(d.pop("effects_json", None), [])
     d["notes"] = _json_or(d.pop("notes_json", None), [])
     d["synth"] = _json_or(d.pop("synth_json", None), {})
+    automation = _json_or(d.pop("automation_json", None), {})
+    if not isinstance(automation, dict):
+        automation = {}
+    d["automation"] = {
+        "volume": automation.get("volume") if isinstance(automation.get("volume"), list) else [],
+        "pan": automation.get("pan") if isinstance(automation.get("pan"), list) else [],
+    }
     return d
 
 
@@ -568,6 +587,8 @@ def _row_to_project_clip(row: sqlite3.Row) -> dict[str, Any]:
     }
     for key, default in defaults.items():
         d[key] = float(d[key]) if d.get(key) is not None else default
+    d["loop"] = bool(d.get("loop"))
+    d["reverse"] = bool(d.get("reverse"))
     return d
 
 
@@ -772,7 +793,12 @@ def update_project_track(
     db_path: Path = DB_PATH,
 ) -> Optional[dict[str, Any]]:
     allowed = {"name", "volume", "pan", "muted", "soloed", "position"}
-    json_fields = {"effects": "effects_json", "notes": "notes_json", "synth": "synth_json"}
+    json_fields = {
+        "effects": "effects_json",
+        "notes": "notes_json",
+        "synth": "synth_json",
+        "automation": "automation_json",
+    }
     sets = []
     args: list[Any] = []
     for key, value in updates.items():
@@ -876,12 +902,17 @@ def update_project_clip(
     updates: dict[str, Any],
     db_path: Path = DB_PATH,
 ) -> Optional[dict[str, Any]]:
-    allowed = {"track_id", "start_sec", "offset_sec", "duration_sec", "gain", "fade_in", "fade_out"}
+    allowed = {
+        "track_id", "start_sec", "offset_sec", "duration_sec",
+        "gain", "fade_in", "fade_out", "loop", "reverse",
+    }
     sets = []
     args: list[Any] = []
     for key, value in updates.items():
         if key not in allowed:
             continue
+        if key in ("loop", "reverse"):
+            value = 1 if value else 0
         sets.append(f"{key} = ?")
         args.append(value)
     if sets:

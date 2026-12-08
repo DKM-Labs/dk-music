@@ -19,8 +19,22 @@ export interface ProjectClip {
   gain: number;
   fade_in: number;
   fade_out: number;
+  loop: boolean;
+  reverse: boolean;
   created_at: string | number;
 }
+
+export interface AutomationPoint {
+  t: number;
+  v: number;
+}
+
+export interface TrackAutomation {
+  volume: AutomationPoint[];
+  pan: AutomationPoint[];
+}
+
+export type AutomationLane = "volume" | "pan";
 
 export interface ProjectTrack {
   id: string;
@@ -38,6 +52,7 @@ export interface ProjectTrack {
   effects: EffectConfig[];
   notes: SynthNote[];
   synth: Record<string, number | string>;
+  automation: TrackAutomation;
 }
 
 export interface Project {
@@ -89,6 +104,7 @@ export interface ProjectTrackPatch {
   effects?: EffectConfig[];
   notes?: SynthNote[];
   synth?: Record<string, number | string>;
+  automation?: TrackAutomation;
 }
 
 export interface ProjectClipCreate {
@@ -109,15 +125,21 @@ export interface ProjectClipPatch {
   gain?: number;
   fade_in?: number;
   fade_out?: number;
+  loop?: boolean;
+  reverse?: boolean;
 }
+
+export type ProjectExportMode = "mix" | "stems";
 
 export interface ProjectExportResult {
   filename: string;
   url: string;
   duration: number;
-  sample_rate: number;
-  channels: number;
-  size_mb: number;
+  mode?: ProjectExportMode;
+  files?: string[];
+  sample_rate?: number;
+  channels?: number;
+  size_mb?: number;
 }
 
 export interface DeletedResponse {

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Download,
   Layers,
   Loader2,
   Piano,
   Scissors,
   SlidersHorizontal,
+  Upload,
   X,
 } from "lucide-react";
 import { api } from "../../api/client";
@@ -15,13 +17,17 @@ import type { EffectConfig } from "../../lib/effects";
 import type { SynthNote } from "../../lib/synth";
 import {
   projectEnd,
+  type AutomationLane,
+  type AutomationPoint,
   type Project,
   type ProjectClip,
   type ProjectClipCreate,
   type ProjectClipPatch,
+  type ProjectExportMode,
   type ProjectExportResult,
   type ProjectSummary,
   type ProjectTrackPatch,
+  type TrackAutomation,
 } from "../../types/project";
 import type { Job } from "../../types/studio";
 import { EffectsRack } from "./EffectsRack";
@@ -140,6 +146,7 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
   const loadSeqRef = useRef(0);
   const stemJobsRef = useRef<StemJobEntry[]>([]);
   const projectEndRef = useRef(0);
+  const midiFileRef = useRef<HTMLInputElement | null>(null);
   const pendingEditsRef = useRef(new Map<string, PendingEdit>());
   const projectIdRef = useRef<string | null>(projectId);
   const previousTrackRef = useRef<string | null>(null);
@@ -175,13 +182,35 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
     }
   }, []);
 
+  const mergePendingEdits = useCallback((detail: Project): Project => {
+    let merged = detail;
+    for (const edit of pendingEditsRef.current.values()) {
+      if (edit.projectId !== detail.id) continue;
+      merged = {
+        ...merged,
+        tracks: merged.tracks.map((track) =>
+          track.id === edit.trackId ? { ...track, ...edit.patch } : track,
+        ),
+      };
+    }
+    return merged;
+  }, []);
+
   const loadProject = useCallback(async (id: string): Promise<Project | null> => {
     const seq = ++loadSeqRef.current;
     setProjectLoading(true);
     try {
       const detail = await projectApi.get(id);
       if (seq !== loadSeqRef.current) return null;
-      setProject(detail);
+      // Drop pending edits for tracks that no longer exist on the server.
+      for (const [key, edit] of Array.from(pendingEditsRef.current.entries())) {
+        if (edit.projectId !== detail.id) continue;
+        if (detail.tracks.some((track) => track.id === edit.trackId)) continue;
+        window.clearTimeout(edit.timer);
+        pendingEditsRef.current.delete(key);
+      }
+      // Keep optimistic debounced edits visible if a reload lands mid-window.
+      setProject(mergePendingEdits(detail));
       syncSummary(detail);
       setSelectedClipId((prev) =>
         prev && detail.tracks.some((track) => track.clips.some((clip) => clip.id === prev))
@@ -198,7 +227,7 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
     } finally {
       if (seq === loadSeqRef.current) setProjectLoading(false);
     }
-  }, [syncSummary]);
+  }, [syncSummary, mergePendingEdits]);
 
   useEffect(() => {
     void loadProjects();
@@ -304,9 +333,17 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
     (sec: number) => {
       const clamped = Math.max(0, sec);
       setPlayhead(clamped);
-      if (isPlaying) void startPlayback(clamped);
+      if (!isPlaying) return;
+      if (projectLength > 0 && clamped >= projectLength) {
+        // Seeking past the end must stop the transport, not leave it stuck.
+        engineRef.current?.stop();
+        setIsPlaying(false);
+        stopTick();
+        return;
+      }
+      void startPlayback(clamped);
     },
-    [isPlaying, startPlayback],
+    [isPlaying, projectLength, startPlayback, stopTick],
   );
 
   // Space toggles transport unless the user is typing or focused on a control.
@@ -407,14 +444,16 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
         setProjects((prev) =>
           prev.map((p) => (p.id === id ? { ...p, name: updated.name } : p)),
         );
-        setProject((prev) => (prev && prev.id === id ? updated : prev));
+        setProject((prev) =>
+          prev && prev.id === id ? mergePendingEdits(updated) : prev,
+        );
         return true;
       } catch (e) {
         setError(errorText(e));
         return false;
       }
     },
-    [],
+    [mergePendingEdits],
   );
 
   const handleDeleteProject = useCallback(
@@ -423,6 +462,12 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
         await projectApi.remove(id);
         setProjects((prev) => prev.filter((p) => p.id !== id));
         if (projectId === id) {
+          // The project is gone: drop its pending edits instead of PATCHing 404.
+          for (const [key, edit] of Array.from(pendingEditsRef.current.entries())) {
+            if (edit.projectId !== id) continue;
+            window.clearTimeout(edit.timer);
+            pendingEditsRef.current.delete(key);
+          }
           haltPlayback();
           onProjectIdChange(null);
           setProject(null);
@@ -581,18 +626,35 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
     [project, selectedTrackId],
   );
 
-  const persistEdit = useCallback(async (edit: PendingEdit) => {
-    if (mountedRef.current) setBusy(true);
-    try {
-      // projectId/trackId were captured when the edit was queued, so a pending
-      // request can never target a different project than the one it came from.
-      await projectApi.updateTrack(edit.projectId, edit.trackId, edit.patch);
-    } catch (e) {
-      if (mountedRef.current) setError(errorText(e));
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  }, []);
+  const persistEdit = useCallback(
+    async (edit: PendingEdit) => {
+      if (mountedRef.current) setBusy(true);
+      try {
+        // projectId/trackId were captured when the edit was queued, so a pending
+        // request can never target a different project than the one it came from.
+        await projectApi.updateTrack(edit.projectId, edit.trackId, edit.patch);
+        // Keep the optimistic value merged until the server confirms it, then
+        // release the slot (a newer edit for the same key may have replaced it).
+        if (pendingEditsRef.current.get(edit.key) === edit) {
+          pendingEditsRef.current.delete(edit.key);
+        }
+      } catch (e) {
+        if (pendingEditsRef.current.get(edit.key) === edit) {
+          pendingEditsRef.current.delete(edit.key);
+        }
+        if (!mountedRef.current) return;
+        setError(errorText(e));
+        // Drop the optimistic value and re-sync from the server (other pending
+        // edits are merged back in by loadProject).
+        if (projectIdRef.current === edit.projectId) {
+          await loadProject(edit.projectId);
+        }
+      } finally {
+        if (mountedRef.current) setBusy(false);
+      }
+    },
+    [loadProject],
+  );
 
   const flushPendingEdits = useCallback(
     (filter?: (edit: PendingEdit) => boolean) => {
@@ -607,40 +669,60 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
   );
 
   const queueTrackEdit = useCallback(
-    (field: "notes" | "effects", patch: ProjectTrackPatch) => {
-      if (!projectId || !selectedTrackId) return;
-      applyTrackLocal(selectedTrackId, patch);
+    (
+      trackId: string,
+      field: "notes" | "effects" | "automation",
+      patch: ProjectTrackPatch,
+    ) => {
+      if (!projectId) return;
+      applyTrackLocal(trackId, patch);
       // One timer per project/track/field: editing another track never
       // cancels this edit.
-      const key = `${projectId}:${selectedTrackId}:${field}`;
+      const key = `${projectId}:${trackId}:${field}`;
       const existing = pendingEditsRef.current.get(key);
       if (existing) window.clearTimeout(existing.timer);
       const edit: PendingEdit = {
         key,
         projectId,
-        trackId: selectedTrackId,
+        trackId,
         patch,
         timer: 0,
       };
       edit.timer = window.setTimeout(() => {
         const current = pendingEditsRef.current.get(key);
         if (current !== edit) return;
-        pendingEditsRef.current.delete(key);
         void persistEdit(edit);
       }, NOTE_DEBOUNCE_MS);
       pendingEditsRef.current.set(key, edit);
     },
-    [projectId, selectedTrackId, applyTrackLocal, persistEdit],
+    [projectId, applyTrackLocal, persistEdit],
   );
 
   const handleNotesChange = useCallback(
-    (notes: SynthNote[]) => queueTrackEdit("notes", { notes }),
-    [queueTrackEdit],
+    (notes: SynthNote[]) => {
+      if (selectedTrackId) queueTrackEdit(selectedTrackId, "notes", { notes });
+    },
+    [selectedTrackId, queueTrackEdit],
   );
 
   const handleEffectsChange = useCallback(
-    (effects: EffectConfig[]) => queueTrackEdit("effects", { effects }),
-    [queueTrackEdit],
+    (effects: EffectConfig[]) => {
+      if (selectedTrackId) queueTrackEdit(selectedTrackId, "effects", { effects });
+    },
+    [selectedTrackId, queueTrackEdit],
+  );
+
+  const handleAutomationChange = useCallback(
+    (trackId: string, lane: AutomationLane, points: AutomationPoint[]) => {
+      const track = project?.tracks.find((candidate) => candidate.id === trackId);
+      if (!track) return;
+      const automation: TrackAutomation =
+        lane === "volume"
+          ? { volume: points, pan: track.automation?.pan ?? [] }
+          : { volume: track.automation?.volume ?? [], pan: points };
+      queueTrackEdit(trackId, "automation", { automation });
+    },
+    [project, queueTrackEdit],
   );
 
   // Leaving a project flushes its pending edits (with their original project
@@ -837,7 +919,7 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
           track_id: trackId,
           track_name: trackName,
         });
-        setProject(detail);
+        setProject(mergePendingEdits(detail));
         syncSummary(detail);
         return true;
       } catch (e) {
@@ -847,7 +929,7 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
         setBusy(false);
       }
     },
-    [projectId, syncSummary],
+    [projectId, syncSummary, mergePendingEdits],
   );
 
   const handleUploadAudio = useCallback(
@@ -933,25 +1015,53 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
       void runAction(async () => {
         if (!projectId) return;
         const updated = await projectApi.update(projectId, { master_gain: value });
-        setProject(updated);
+        setProject(mergePendingEdits(updated));
       });
     },
-    [projectId, runAction],
+    [projectId, runAction, mergePendingEdits],
   );
 
-  const handleExport = useCallback(() => {
-    void (async () => {
-      if (!projectId) return;
-      setExporting(true);
-      try {
-        setExportResult(await projectApi.exportProject(projectId, {}));
-      } catch (e) {
-        setError(errorText(e));
-      } finally {
-        setExporting(false);
-      }
-    })();
-  }, [projectId]);
+  const handleExport = useCallback(
+    (mode: ProjectExportMode, range: { start_sec?: number; end_sec?: number }) => {
+      void (async () => {
+        if (!projectId) return;
+        setExporting(true);
+        try {
+          setExportResult(
+            await projectApi.exportProject(projectId, { ...range, mode }),
+          );
+        } catch (e) {
+          setError(errorText(e));
+        } finally {
+          setExporting(false);
+        }
+      })();
+    },
+    [projectId],
+  );
+
+  const handleImportMidi = useCallback(
+    (file: File) => {
+      void (async () => {
+        if (!projectId || !selectedTrackId) return;
+        setBusy(true);
+        try {
+          await projectApi.importMidi(projectId, selectedTrackId, file);
+          await loadProject(projectId);
+        } catch (e) {
+          setError(errorText(e));
+        } finally {
+          setBusy(false);
+        }
+      })();
+    },
+    [projectId, selectedTrackId, loadProject],
+  );
+
+  const getAnalyser = useCallback(
+    () => engineRef.current?.getAnalyser() ?? null,
+    [],
+  );
 
   const selectedClip: ProjectClip | null = useMemo(() => {
     if (!project || !selectedClipId) return null;
@@ -1026,6 +1136,7 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
             exportResult={exportResult}
             onSelectClip={handleSelectClip}
             onSelectTrack={setSelectedTrackId}
+            onAutomationChange={handleAutomationChange}
             onTogglePlay={togglePlay}
             onStop={stopPlayback}
             onSeek={handleSeek}
@@ -1104,7 +1215,50 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
                       : `${selectedTrack.clips.length} clips`}
                     {" · "}
                     {selectedTrack.effects?.length ?? 0} fx
+                    {" · "}
+                    {(selectedTrack.automation?.volume?.length ?? 0) +
+                      (selectedTrack.automation?.pan?.length ?? 0)}{" "}
+                    auto
                   </span>
+                )}
+
+                {selectedTrack?.kind === "midi" && projectId && (
+                  <>
+                    <input
+                      ref={midiFileRef}
+                      type="file"
+                      accept=".mid,.midi,audio/midi"
+                      className="hidden"
+                      aria-label="Import MIDI file"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (file) handleImportMidi(file);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => midiFileRef.current?.click()}
+                      aria-label={`Import MIDI file into ${selectedTrack.name}`}
+                      title="Import .mid"
+                      className="kiln-btn-ghost px-1.5 shrink-0"
+                      style={{ minHeight: 24 }}
+                    >
+                      <Upload className="w-3 h-3" />
+                      <span className="hidden sm:inline">.mid</span>
+                    </button>
+                    <a
+                      href={projectApi.exportMidiUrl(projectId, selectedTrack.id)}
+                      download={`${selectedTrack.name || "track"}.mid`}
+                      aria-label={`Export ${selectedTrack.name} as MIDI`}
+                      title="Export .mid"
+                      className="kiln-btn-ghost px-1.5 shrink-0"
+                      style={{ minHeight: 24 }}
+                    >
+                      <Download className="w-3 h-3" />
+                      <span className="hidden sm:inline">.mid</span>
+                    </a>
+                  </>
                 )}
               </div>
 
@@ -1271,6 +1425,8 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
           onMasterGain={handleMasterGain}
           onClipPatch={handleClipPatch}
           onClipDelete={handleClipDelete}
+          isPlaying={isPlaying}
+          getAnalyser={getAnalyser}
         />
       </div>
     </div>

@@ -1,13 +1,21 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent, PointerEvent as ReactPointerEvent } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  ChangeEvent,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+} from "react";
 import {
+  Activity,
   AudioLines,
   Download,
+  FileArchive,
+  FlipHorizontal,
   ListMusic,
   Loader2,
   Pause,
   Play,
   Plus,
+  Repeat,
   Scissors,
   Square,
   Trash2,
@@ -17,7 +25,17 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { api } from "../../api/client";
-import { projectEnd, type Project, type ProjectClip, type ProjectClipPatch, type ProjectExportResult, type ProjectTrack } from "../../types/project";
+import {
+  projectEnd,
+  type AutomationLane,
+  type AutomationPoint,
+  type Project,
+  type ProjectClip,
+  type ProjectClipPatch,
+  type ProjectExportMode,
+  type ProjectExportResult,
+  type ProjectTrack,
+} from "../../types/project";
 import { getWaveformPeaks } from "../../lib/waveform";
 import type { SynthNote } from "../../lib/synth";
 import type { Track } from "../../types/studio";
@@ -30,6 +48,7 @@ const MAX_PX_PER_SEC = 480;
 const DEFAULT_PX_PER_SEC = 60;
 const SNAP_SEC = 0.25;
 const MIN_CLIP_SEC = 0.25;
+const AUTO_LANE_H = 56;
 const TICK_STEPS = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300];
 
 interface TimelineProps {
@@ -45,6 +64,11 @@ interface TimelineProps {
   exportResult: ProjectExportResult | null;
   onSelectClip: (clipId: string | null) => void;
   onSelectTrack: (trackId: string) => void;
+  onAutomationChange: (
+    trackId: string,
+    lane: AutomationLane,
+    points: AutomationPoint[],
+  ) => void;
   onTogglePlay: () => void;
   onStop: () => void;
   onSeek: (sec: number) => void;
@@ -55,7 +79,10 @@ interface TimelineProps {
   onDeleteClip: (clipId: string) => void;
   onSplitClip: (clipId: string, atSec: number) => void;
   onUpdateClip: (clipId: string, patch: ProjectClipPatch) => void;
-  onExport: () => void;
+  onExport: (
+    mode: ProjectExportMode,
+    range: { start_sec?: number; end_sec?: number },
+  ) => void;
   onError: (message: string) => void;
 }
 
@@ -231,6 +258,42 @@ interface DragState {
   previewDuration: number;
   previewTrackId: string;
   moved: boolean;
+  rowBounds: Array<{ index: number; top: number; bottom: number }>;
+}
+
+interface AutoDragState {
+  trackId: string;
+  lane: AutomationLane;
+  index: number;
+  startX: number;
+  startY: number;
+  laneTop: number;
+  origT: number;
+  origV: number;
+  t: number;
+  v: number;
+  moved: boolean;
+  base: AutomationPoint[];
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function automationValueToY(value: number, lane: AutomationLane, height: number): number {
+  const usable = Math.max(1, height - 8);
+  const ratio =
+    lane === "volume"
+      ? 1 - clampNumber(value, 0, 2) / 2
+      : 1 - (clampNumber(value, -1, 1) + 1) / 2;
+  return 4 + ratio * usable;
+}
+
+function automationYToValue(y: number, lane: AutomationLane, height: number): number {
+  const usable = Math.max(1, height - 8);
+  const ratio = clampNumber((y - 4) / usable, 0, 1);
+  if (lane === "volume") return round3((1 - ratio) * 2);
+  return round3(1 - ratio * 2);
 }
 
 export function Timeline({
@@ -246,6 +309,7 @@ export function Timeline({
   exportResult,
   onSelectClip,
   onSelectTrack,
+  onAutomationChange,
   onTogglePlay,
   onStop,
   onSeek,
@@ -268,6 +332,15 @@ export function Timeline({
 
   const dragRef = useRef<DragState | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const autoDragRef = useRef<AutoDragState | null>(null);
+  const [autoDrag, setAutoDrag] = useState<AutoDragState | null>(null);
+  const suppressAutoClickUntilRef = useRef(0);
+  const lanesRef = useRef<HTMLDivElement | null>(null);
+  const [automationOpen, setAutomationOpen] = useState<Set<string>>(() => new Set());
+  const [automationLanes, setAutomationLanes] = useState<Record<string, AutomationLane>>({});
+  const [exportOpen, setExportOpen] = useState(false);
+  const [rangeStart, setRangeStart] = useState("");
+  const [rangeEnd, setRangeEnd] = useState("");
 
   const tracks = useMemo(() => project?.tracks ?? [], [project]);
   const clipById = useMemo(() => {
@@ -323,11 +396,16 @@ export function Timeline({
 
       if (d.mode === "move") {
         d.previewStart = Math.max(0, snap(d.origStart + dx / pxPerSec));
-        const index = clamp(
-          d.origTrackIndex + Math.round(dy / LANE_H),
-          0,
-          Math.max(0, tracks.length - 1),
+        const hit = d.rowBounds.find(
+          (bounds) => e.clientY >= bounds.top && e.clientY < bounds.bottom,
         );
+        const index = hit
+          ? hit.index
+          : clamp(
+              d.origTrackIndex + Math.round(dy / LANE_H),
+              0,
+              Math.max(0, tracks.length - 1),
+            );
         const candidate = tracks[index];
         // Audio clips only land on audio tracks; MIDI lanes render notes.
         d.previewTrackId =
@@ -385,6 +463,138 @@ export function Timeline({
     };
   }, [pxPerSec, tracks, onUpdateClip]);
 
+  // Automation point drag: preview locally, commit on pointer up.
+  useEffect(() => {
+    const handleMove = (e: PointerEvent) => {
+      const d = autoDragRef.current;
+      if (!d) return;
+      const dx = e.clientX - d.startX;
+      const dy = e.clientY - d.startY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) d.moved = true;
+      d.t = clampNumber(d.origT + dx / pxPerSec, 0, contentSeconds);
+      d.v = automationYToValue(e.clientY - d.laneTop, d.lane, AUTO_LANE_H);
+      setAutoDrag({ ...d });
+    };
+    const handleUp = () => {
+      const d = autoDragRef.current;
+      if (!d) return;
+      autoDragRef.current = null;
+      setAutoDrag(null);
+      if (!d.moved) return;
+      // A drag can emit a trailing click on the lane; don't add a point there.
+      suppressAutoClickUntilRef.current = performance.now() + 250;
+      const moved = { t: round3(d.t), v: round3(d.v) };
+      const next = d.base
+        .filter((_, index) => index !== d.index)
+        .filter((point) => Math.abs(point.t - moved.t) > 1e-6);
+      next.push(moved);
+      next.sort((a, b) => a.t - b.t);
+      onAutomationChange(d.trackId, d.lane, next);
+    };
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    return () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+    };
+  }, [pxPerSec, contentSeconds, onAutomationChange]);
+
+  const toggleAutomation = (trackId: string) => {
+    setAutomationOpen((prev) => {
+      const next = new Set(prev);
+      if (next.has(trackId)) next.delete(trackId);
+      else next.add(trackId);
+      return next;
+    });
+  };
+
+  const laneFor = (trackId: string): AutomationLane => automationLanes[trackId] ?? "volume";
+
+  const setLaneFor = (trackId: string, lane: AutomationLane) => {
+    setAutomationLanes((prev) => ({ ...prev, [trackId]: lane }));
+  };
+
+  const addAutomationPoint = (
+    track: ProjectTrack,
+    lane: AutomationLane,
+    e: ReactMouseEvent<HTMLDivElement>,
+  ) => {
+    if (performance.now() < suppressAutoClickUntilRef.current) {
+      suppressAutoClickUntilRef.current = 0;
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const t = Math.max(0, round3((e.clientX - rect.left) / pxPerSec));
+    const v = automationYToValue(e.clientY - rect.top, lane, AUTO_LANE_H);
+    // The backend requires strictly ascending timestamps: replace on collision.
+    const points = [
+      ...(track.automation?.[lane] ?? []).filter(
+        (point) => Math.abs(point.t - t) > 1e-6,
+      ),
+      { t, v },
+    ].sort((a, b) => a.t - b.t);
+    onAutomationChange(track.id, lane, points);
+  };
+
+  const removeAutomationPoint = (
+    track: ProjectTrack,
+    lane: AutomationLane,
+    index: number,
+  ) => {
+    const points = (track.automation?.[lane] ?? []).filter((_, i) => i !== index);
+    onAutomationChange(track.id, lane, points);
+  };
+
+  const beginAutomationDrag = (
+    e: ReactPointerEvent<HTMLElement>,
+    track: ProjectTrack,
+    lane: AutomationLane,
+    index: number,
+  ) => {
+    if (e.button !== 0 || autoDragRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const point = (track.automation?.[lane] ?? [])[index];
+    if (!point) return;
+    const laneEl = e.currentTarget.parentElement;
+    const rect = laneEl?.getBoundingClientRect();
+    const state: AutoDragState = {
+      trackId: track.id,
+      lane,
+      index,
+      startX: e.clientX,
+      startY: e.clientY,
+      laneTop: rect?.top ?? 0,
+      origT: point.t,
+      origV: point.v,
+      t: point.t,
+      v: point.v,
+      moved: false,
+      base: [...(track.automation?.[lane] ?? [])],
+    };
+    autoDragRef.current = state;
+    setAutoDrag(state);
+  };
+
+  const submitExport = (mode: ProjectExportMode) => {
+    const start = rangeStart.trim() === "" ? undefined : Number(rangeStart);
+    const end = rangeEnd.trim() === "" ? undefined : Number(rangeEnd);
+    if (
+      (start !== undefined && !Number.isFinite(start)) ||
+      (end !== undefined && !Number.isFinite(end))
+    ) {
+      onError("Export range must be numeric.");
+      return;
+    }
+    if (start !== undefined && end !== undefined && start >= end) {
+      onError("Export range end must be after start.");
+      return;
+    }
+    onExport(mode, { start_sec: start, end_sec: end });
+  };
+
   const beginDrag = (
     e: ReactPointerEvent<HTMLElement>,
     clip: ProjectClip,
@@ -395,6 +605,15 @@ export function Timeline({
     e.preventDefault();
     e.stopPropagation();
     onSelectClip(clip.id);
+    const rows = lanesRef.current?.querySelectorAll<HTMLElement>("[data-track-row]") ?? [];
+    const rowBounds = Array.from(rows).map((el) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        index: Number(el.dataset.trackRow ?? "0"),
+        top: rect.top,
+        bottom: rect.bottom,
+      };
+    });
     const state: DragState = {
       mode,
       clipId: clip.id,
@@ -410,6 +629,7 @@ export function Timeline({
       previewDuration: clip.duration_sec,
       previewTrackId: clip.track_id,
       moved: false,
+      rowBounds,
     };
     dragRef.current = state;
     setDrag(state);
@@ -469,6 +689,16 @@ export function Timeline({
         >
           {name}
         </div>
+        {(clip.loop || clip.reverse) && (
+          <div
+            className="absolute bottom-0.5 right-1 flex items-center gap-0.5 pointer-events-none"
+            aria-hidden="true"
+            style={{ color: "var(--color-ink)" }}
+          >
+            {clip.loop && <Repeat className="w-2.5 h-2.5" />}
+            {clip.reverse && <FlipHorizontal className="w-2.5 h-2.5" />}
+          </div>
+        )}
         {!preview && (
           <>
             <div
@@ -735,29 +965,129 @@ export function Timeline({
           <ZoomIn className="w-3.5 h-3.5" />
         </button>
 
-        <button
-          type="button"
-          onClick={onExport}
-          disabled={!project || exporting}
-          aria-label="Export project mix"
-          title="Export project mix"
-          className="kiln-btn-ghost px-1.5"
-          style={{ minHeight: 28 }}
-        >
-          {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-        </button>
-        {exportResult && (
-          <a
-            href={exportResult.url}
-            download={exportResult.filename}
-            className="kiln-btn-ghost px-2 text-[11px] max-w-[180px]"
-            style={{ minHeight: 28, color: "var(--color-accent)" }}
-            title={`Download ${exportResult.filename} (${exportResult.size_mb.toFixed(1)} MB)`}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => setExportOpen((v) => !v)}
+            disabled={!project}
+            aria-label="Export project"
+            aria-expanded={exportOpen}
+            title="Export"
+            className="kiln-btn-ghost px-1.5"
+            style={{ minHeight: 28 }}
           >
-            <Download className="w-3 h-3 shrink-0" />
-            <span className="truncate">{exportResult.filename}</span>
-          </a>
-        )}
+            {exporting ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {exportOpen && (
+            <div
+              className="absolute z-50 mt-1 right-0 w-80 kiln-well p-2 space-y-2"
+              style={{ backgroundColor: "var(--color-paper-2)" }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium">Export</span>
+                <button
+                  type="button"
+                  onClick={() => setExportOpen(false)}
+                  aria-label="Close export menu"
+                  className="kiln-btn-ghost px-1"
+                  style={{ minHeight: 20 }}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <label className="block">
+                  <span className="text-[10px]" style={{ color: "var(--color-muted)" }}>
+                    Start (s)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={0.1}
+                    value={rangeStart}
+                    onChange={(e) => setRangeStart(e.target.value)}
+                    placeholder="0"
+                    aria-label="Export range start"
+                    className="kiln-input w-full px-1.5 text-[11px]"
+                    style={{ minHeight: 26 }}
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-[10px]" style={{ color: "var(--color-muted)" }}>
+                    End (s)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={0.1}
+                    value={rangeEnd}
+                    onChange={(e) => setRangeEnd(e.target.value)}
+                    placeholder={projectLength > 0 ? projectLength.toFixed(1) : "end"}
+                    aria-label="Export range end"
+                    className="kiln-input w-full px-1.5 text-[11px]"
+                    style={{ minHeight: 26 }}
+                  />
+                </label>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => submitExport("mix")}
+                  disabled={exporting}
+                  className="kiln-btn-ember flex-1 text-[11px]"
+                  style={{ minHeight: 28 }}
+                >
+                  <Download className="w-3 h-3" /> Export mix
+                </button>
+                <button
+                  type="button"
+                  onClick={() => submitExport("stems")}
+                  disabled={exporting}
+                  className="kiln-btn-ghost flex-1 text-[11px]"
+                  style={{ minHeight: 28 }}
+                >
+                  <FileArchive className="w-3 h-3" /> Stems (zip)
+                </button>
+              </div>
+
+              {exportResult && (
+                <div className="pt-1 border-t kiln-seam space-y-1">
+                  <a
+                    href={exportResult.url}
+                    download={exportResult.filename}
+                    className="text-[11px] inline-flex items-center gap-1 max-w-full"
+                    style={{ color: "var(--color-accent)" }}
+                    title={`Download ${exportResult.filename}`}
+                  >
+                    <Download className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{exportResult.filename}</span>
+                  </a>
+                  {exportResult.files && exportResult.files.length > 0 && (
+                    <ul className="max-h-28 overflow-y-auto kiln-scroll space-y-0.5">
+                      {exportResult.files.map((file) => (
+                        <li
+                          key={file}
+                          className="text-[10px] kiln-mono truncate"
+                          style={{ color: "var(--color-muted)" }}
+                          title={file}
+                        >
+                          {file}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {!project ? (
@@ -787,7 +1117,7 @@ export function Timeline({
         </div>
       ) : (
         <div className="flex-1 min-h-0 overflow-auto kiln-scroll">
-          <div className="relative" style={{ width: HEADER_W + contentWidth }}>
+          <div ref={lanesRef} className="relative" style={{ width: HEADER_W + contentWidth }}>
             {/* Ruler */}
             <div
               className="flex sticky top-0 z-30"
@@ -848,92 +1178,270 @@ export function Timeline({
             </div>
 
             {/* Lanes */}
-            {tracks.map((track, index) => (
-              <div key={track.id} className="flex border-b kiln-seam" style={{ height: LANE_H }}>
-                <button
-                  type="button"
-                  onClick={() => onSelectTrack(track.id)}
-                  aria-pressed={selectedTrackId === track.id}
-                  aria-label={`Select track ${track.name}`}
-                  className="sticky left-0 z-20 shrink-0 flex items-center gap-2 px-2 border-r kiln-seam text-left"
-                  style={{
-                    width: HEADER_W,
-                    backgroundColor:
-                      selectedTrackId === track.id
-                        ? "var(--color-paper-3)"
-                        : "var(--color-paper-2)",
-                    boxShadow:
-                      selectedTrackId === track.id
-                        ? "inset 2px 0 0 var(--color-accent)"
-                        : undefined,
-                  }}
-                >
-                  <span
-                    className="w-2 h-8 rounded-full shrink-0"
-                    style={{ backgroundColor: track.color || "var(--color-accent)" }}
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[11px] font-medium truncate" title={track.name}>
-                      {track.name}
-                    </div>
+            {tracks.map((track, index) => {
+              const lane = laneFor(track.id);
+              const lanePoints = track.automation?.[lane] ?? [];
+              const automationCount =
+                (track.automation?.volume?.length ?? 0) +
+                (track.automation?.pan?.length ?? 0);
+              const automationVisible = automationOpen.has(track.id);
+              const previewActive =
+                autoDrag !== null && autoDrag.trackId === track.id && autoDrag.lane === lane;
+              const displayPoints = previewActive
+                ? [
+                    ...lanePoints.filter((_, i) => i !== autoDrag.index),
+                    { t: autoDrag.t, v: autoDrag.v },
+                  ].sort((a, b) => a.t - b.t)
+                : lanePoints;
+              const polyline =
+                displayPoints.length > 0
+                  ? [
+                      `0,${automationValueToY(displayPoints[0].v, lane, AUTO_LANE_H)}`,
+                      ...displayPoints.map(
+                        (point) =>
+                          `${point.t * pxPerSec},${automationValueToY(point.v, lane, AUTO_LANE_H)}`,
+                      ),
+                      `${contentWidth},${automationValueToY(
+                        displayPoints[displayPoints.length - 1].v,
+                        lane,
+                        AUTO_LANE_H,
+                      )}`,
+                    ].join(" ")
+                  : "";
+              const selected = selectedTrackId === track.id;
+
+              return (
+                <Fragment key={track.id}>
+                  <div
+                    data-track-row={index}
+                    className="flex border-b kiln-seam"
+                    style={{ height: LANE_H }}
+                  >
                     <div
-                      className="text-[10px] kiln-figure flex items-center gap-1 flex-wrap"
-                      style={{ color: "var(--color-muted)" }}
+                      className="sticky left-0 z-20 shrink-0 flex items-center gap-1 pl-2 pr-1 border-r kiln-seam"
+                      style={{
+                        width: HEADER_W,
+                        backgroundColor: selected
+                          ? "var(--color-paper-3)"
+                          : "var(--color-paper-2)",
+                        boxShadow: selected
+                          ? "inset 2px 0 0 var(--color-accent)"
+                          : undefined,
+                      }}
                     >
-                      <span>{track.clips.length} clips</span>
-                      {track.kind === "midi" && <span>{track.notes?.length ?? 0} notes</span>}
-                      {(track.effects?.length ?? 0) > 0 && <span>{track.effects.length} fx</span>}
-                      {track.muted && <span style={{ color: "var(--color-err)" }}>M</span>}
-                      {track.soloed && <span style={{ color: "var(--color-accent)" }}>S</span>}
+                      <button
+                        type="button"
+                        onClick={() => onSelectTrack(track.id)}
+                        aria-pressed={selected}
+                        aria-label={`Select track ${track.name}`}
+                        className="flex-1 min-w-0 h-full flex items-center gap-1.5 text-left"
+                      >
+                        <span
+                          className="w-2 h-8 rounded-full shrink-0"
+                          style={{ backgroundColor: track.color || "var(--color-accent)" }}
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[11px] font-medium truncate" title={track.name}>
+                            {track.name}
+                          </div>
+                          <div
+                            className="text-[10px] kiln-figure flex items-center gap-1 flex-wrap"
+                            style={{ color: "var(--color-muted)" }}
+                          >
+                            <span>{track.clips.length} clips</span>
+                            {track.kind === "midi" && (
+                              <span>{track.notes?.length ?? 0} notes</span>
+                            )}
+                            {(track.effects?.length ?? 0) > 0 && (
+                              <span>{track.effects.length} fx</span>
+                            )}
+                            {automationCount > 0 && <span>{automationCount} auto</span>}
+                            {track.muted && (
+                              <span style={{ color: "var(--color-err)" }}>M</span>
+                            )}
+                            {track.soloed && (
+                              <span style={{ color: "var(--color-accent)" }}>S</span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => toggleAutomation(track.id)}
+                        aria-pressed={automationVisible}
+                        aria-label={`Toggle automation lane for ${track.name}`}
+                        title="Automation lane"
+                        className="kiln-btn-ghost px-1 shrink-0"
+                        style={{ minHeight: 22 }}
+                      >
+                        <Activity className="w-3 h-3" />
+                      </button>
+                    </div>
+
+                    <div
+                      className="relative shrink-0"
+                      onPointerDown={() => onSelectClip(null)}
+                      onClick={() => onSelectTrack(track.id)}
+                      style={{
+                        width: contentWidth,
+                        backgroundColor:
+                          index % 2 === 0 ? "transparent" : "rgba(255,255,255,0.012)",
+                        backgroundImage:
+                          "linear-gradient(to right, rgba(255,255,255,0.05) 1px, transparent 1px)",
+                        backgroundSize: `${tickStep * pxPerSec}px 100%`,
+                      }}
+                    >
+                      {track.kind === "midi" ? (
+                        <MidiNoteBlocks
+                          notes={track.notes ?? []}
+                          pxPerSec={pxPerSec}
+                          color={track.color || "var(--color-accent)"}
+                        />
+                      ) : (
+                        <>
+                          {track.clips
+                            .filter((clip) => clip.id !== drag?.clipId)
+                            .map((clip) => renderClip(clip, track, index, false))}
+                          {drag &&
+                            drag.previewTrackId === track.id &&
+                            (() => {
+                              const original = clipById.get(drag.clipId);
+                              if (!original) return null;
+                              return renderClip(
+                                {
+                                  ...original,
+                                  start_sec: drag.previewStart,
+                                  offset_sec: drag.previewOffset,
+                                  duration_sec: drag.previewDuration,
+                                },
+                                track,
+                                index,
+                                true,
+                              );
+                            })()}
+                        </>
+                      )}
                     </div>
                   </div>
-                </button>
-                <div
-                  className="relative shrink-0"
-                  onPointerDown={() => onSelectClip(null)}
-                  onClick={() => onSelectTrack(track.id)}
-                  style={{
-                    width: contentWidth,
-                    backgroundColor: index % 2 === 0 ? "transparent" : "rgba(255,255,255,0.012)",
-                    backgroundImage:
-                      "linear-gradient(to right, rgba(255,255,255,0.05) 1px, transparent 1px)",
-                    backgroundSize: `${tickStep * pxPerSec}px 100%`,
-                  }}
-                >
-                  {track.kind === "midi" ? (
-                    <MidiNoteBlocks
-                      notes={track.notes ?? []}
-                      pxPerSec={pxPerSec}
-                      color={track.color || "var(--color-accent)"}
-                    />
-                  ) : (
-                    <>
-                      {track.clips
-                        .filter((clip) => clip.id !== drag?.clipId)
-                        .map((clip) => renderClip(clip, track, index, false))}
-                      {drag &&
-                        drag.previewTrackId === track.id &&
-                        (() => {
-                          const original = clipById.get(drag.clipId);
-                          if (!original) return null;
-                          return renderClip(
-                            {
-                              ...original,
-                              start_sec: drag.previewStart,
-                              offset_sec: drag.previewOffset,
-                              duration_sec: drag.previewDuration,
-                            },
-                            track,
-                            index,
-                            true,
+
+                  {automationVisible && (
+                    <div
+                      data-track-row={index}
+                      className="flex border-b kiln-seam"
+                      style={{ height: AUTO_LANE_H }}
+                    >
+                      <div
+                        className="sticky left-0 z-20 shrink-0 flex items-center px-2 border-r kiln-seam"
+                        style={{
+                          width: HEADER_W,
+                          backgroundColor: "var(--color-paper-2)",
+                        }}
+                      >
+                        <select
+                          aria-label={`Automation lane for ${track.name}`}
+                          value={lane}
+                          onChange={(e) => setLaneFor(track.id, e.target.value as AutomationLane)}
+                          className="kiln-input w-full px-1 text-[10px]"
+                          style={{ minHeight: 24 }}
+                        >
+                          <option value="volume">Volume</option>
+                          <option value="pan">Pan</option>
+                        </select>
+                      </div>
+
+                      <div
+                        className="relative shrink-0 cursor-crosshair"
+                        style={{
+                          width: contentWidth,
+                          height: AUTO_LANE_H,
+                          backgroundColor: "rgba(255,255,255,0.02)",
+                        }}
+                        onClick={(e) => addAutomationPoint(track, lane, e)}
+                      >
+                        <svg
+                          width={contentWidth}
+                          height={AUTO_LANE_H}
+                          className="absolute inset-0 pointer-events-none"
+                          aria-hidden="true"
+                        >
+                          {displayPoints.length > 0 && (
+                            <polyline
+                              points={polyline}
+                              fill="none"
+                              stroke={track.color || "var(--color-accent)"}
+                              strokeWidth={1.5}
+                              opacity={0.85}
+                            />
+                          )}
+                        </svg>
+
+                        {previewActive && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute rounded-full pointer-events-none"
+                            style={{
+                              left: autoDrag.t * pxPerSec,
+                              top: automationValueToY(autoDrag.v, lane, AUTO_LANE_H),
+                              width: 9,
+                              height: 9,
+                              transform: "translate(-50%, -50%)",
+                              backgroundColor: "var(--color-accent)",
+                              boxShadow: "0 0 0 2px var(--color-focus)",
+                            }}
+                          />
+                        )}
+
+                        {lanePoints.map((point, pointIndex) => {
+                          if (previewActive && pointIndex === autoDrag.index) return null;
+                          return (
+                            <button
+                              key={`${track.id}-${lane}-${pointIndex}`}
+                              type="button"
+                              aria-label={`${lane} automation point at ${point.t.toFixed(
+                                2,
+                              )} seconds, value ${point.v.toFixed(2)}`}
+                              title={`${lane} · ${point.t.toFixed(2)}s · ${point.v.toFixed(2)}`}
+                              onPointerDown={(e) =>
+                                beginAutomationDrag(e, track, lane, pointIndex)
+                              }
+                              onClick={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                removeAutomationPoint(track, lane, pointIndex);
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                removeAutomationPoint(track, lane, pointIndex);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Delete" || e.key === "Backspace") {
+                                  e.preventDefault();
+                                  removeAutomationPoint(track, lane, pointIndex);
+                                }
+                              }}
+                              className="absolute rounded-full focus-visible:outline-2 focus-visible:outline-offset-2"
+                              style={{
+                                left: point.t * pxPerSec,
+                                top: automationValueToY(point.v, lane, AUTO_LANE_H),
+                                width: 9,
+                                height: 9,
+                                transform: "translate(-50%, -50%)",
+                                backgroundColor: track.color || "var(--color-accent)",
+                                boxShadow: "0 0 0 1.5px var(--color-paper)",
+                                outlineColor: "var(--color-focus)",
+                                touchAction: "none",
+                              }}
+                            />
                           );
-                        })()}
-                    </>
+                        })}
+                      </div>
+                    </div>
                   )}
-                </div>
-              </div>
-            ))}
+                </Fragment>
+              );
+            })}
 
             {tracks.length === 0 && (
               <div className="flex" style={{ minHeight: 96 }}>

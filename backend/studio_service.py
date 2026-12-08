@@ -12,8 +12,10 @@ synth (oscillator + ADSR + velocity, polyphonic sum). Track effects stored in
 import math
 import os
 import shutil
+import tempfile
 import time
 import uuid
+import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
@@ -307,13 +309,60 @@ def _adsr_at(
     return env
 
 
+def _automation_lane(automation: Any, lane: str) -> list[dict[str, Any]]:
+    if not isinstance(automation, dict):
+        return []
+    points = automation.get(lane)
+    return points if isinstance(points, list) else []
+
+
+def _lane_envelope(points: list[dict[str, Any]], times: np.ndarray, default: float) -> np.ndarray:
+    """Piecewise-linear automation evaluated at ``times``; flat default when empty."""
+    pairs: list[tuple[float, float]] = []
+    for point in points:
+        if not isinstance(point, dict):
+            continue
+        try:
+            t = float(point.get("t"))
+            v = float(point.get("v"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(t) and math.isfinite(v):
+            pairs.append((t, v))
+    if not pairs:
+        return np.full(times.shape, default, dtype=np.float64)
+    merged: list[tuple[float, float]] = []
+    for t, v in sorted(pairs, key=lambda item: item[0]):
+        if merged and merged[-1][0] == t:
+            merged[-1] = (t, v)
+        else:
+            merged.append((t, v))
+    return np.interp(times, [p[0] for p in merged], [p[1] for p in merged])
+
+
+def _segment_gains(
+    automation: Any,
+    times: np.ndarray,
+    volume: float,
+    pan: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-sample (left, right) gains from static volume/pan plus automation lanes."""
+    volumes = _lane_envelope(_automation_lane(automation, "volume"), times, volume)
+    pans = _lane_envelope(_automation_lane(automation, "pan"), times, pan)
+    angle = (np.clip(pans, -1.0, 1.0) + 1.0) * math.pi / 4.0
+    scale = math.sqrt(2.0)
+    return volumes * np.cos(angle) * scale, volumes * np.sin(angle) * scale
+
+
 def _render_midi_track(
     notes: list[dict[str, Any]],
     synth: dict[str, Any],
     buffer: np.ndarray,
     window_start: int,
     sample_rate: int,
-    channel_gains: tuple[float, float],
+    automation: Any,
+    volume: float,
+    pan: float,
 ) -> None:
     """Mix polyphonic MIDI notes into ``buffer`` (which begins at window_start)."""
     waveform = str(synth.get("waveform", DEFAULT_SYNTH["waveform"])).strip().lower()
@@ -365,8 +414,10 @@ def _render_midi_track(
         )
         segment = _oscillator(waveform, phase) * envelope * velocity * synth_gain
         offset = lo - window_start
-        buffer[offset:offset + segment.shape[0], 0] += segment * channel_gains[0]
-        buffer[offset:offset + segment.shape[0], 1] += segment * channel_gains[1]
+        times = np.arange(lo, hi, dtype=np.float64) / sample_rate
+        left, right = _segment_gains(automation, times, volume, pan)
+        buffer[offset:offset + segment.shape[0], 0] += segment * left
+        buffer[offset:offset + segment.shape[0], 1] += segment * right
 
 
 def _finite(name: str, value: Any) -> float:
@@ -385,28 +436,9 @@ def mixdown(
     """Render a project (or a time range of it) to a 48 kHz stereo PCM_16 WAV."""
     sr = TARGET_SAMPLE_RATE
     tracks = project.get("tracks") or []
-    clips = [(track, clip) for track in tracks for clip in (track.get("clips") or [])]
-    midi_tracks = [
-        track
-        for track in tracks
-        if str(track.get("kind") or "audio") == "midi" and (track.get("notes") or [])
-    ]
-    if not clips and not midi_tracks:
+    if not _has_content(tracks):
         raise ValueError("Project has no clips or MIDI notes to export.")
-
-    duration = _finite("Project duration", project_duration(tracks))
-    start = 0.0 if start_sec is None else _finite("start_sec", start_sec)
-    end = duration if end_sec is None else _finite("end_sec", end_sec)
-    # Intersect the requested range with the project timeline.
-    start = max(0.0, start)
-    end = min(end, duration)
-    if start >= end:
-        raise ValueError("Invalid export range.")
-    if end - start > MAX_EXPORT_SECONDS:
-        raise ValueError(f"Export range must be at most {MAX_EXPORT_SECONDS:.0f} seconds.")
-
-    start_sample = int(round(start * sr))
-    end_sample = max(start_sample + 1, int(round(end * sr)))
+    start_sample, end_sample = _export_window(project, start_sec, end_sec)
     window_len = end_sample - start_sample
     # float32 keeps the worst-case window (~1800 s stereo) around 0.7 GB.
     buffer = np.zeros((window_len, TARGET_CHANNELS), dtype=np.float32)
@@ -414,58 +446,9 @@ def mixdown(
     # Mute wins over solo: a soloed-but-muted track must not silence the mix.
     any_soloed = any(bool(t.get("soloed")) and not bool(t.get("muted")) for t in tracks)
     for track in tracks:
-        if bool(track.get("muted")):
+        if not _track_audible(track, any_soloed):
             continue
-        if any_soloed and not bool(track.get("soloed")):
-            continue
-        left_gain, right_gain = _pan_gains(_finite("pan", track.get("pan") or 0.0))
-        volume = max(0.0, _finite("volume", track.get("volume", 1.0)))
-        channel_gains = (volume * left_gain, volume * right_gain)
-
-        if str(track.get("kind") or "audio") == "midi":
-            _render_midi_track(
-                track.get("notes") or [],
-                track.get("synth") or {},
-                buffer,
-                start_sample,
-                sr,
-                channel_gains,
-            )
-            continue
-
-        for clip in track.get("clips") or []:
-            path = resolve_source(str(clip["source"]), outputs_dir, project["id"])
-            if not path.is_file():
-                raise ValueError(f"Clip source not found: {clip['source']}")
-            data, src_sr = _read_stereo(path)
-            offset = max(0.0, _finite("offset_sec", clip.get("offset_sec") or 0.0))
-            clip_duration = max(0.0, _finite("duration_sec", clip.get("duration_sec") or 0.0))
-            off_i = int(round(offset * src_sr))
-            dur_i = int(round(clip_duration * src_sr))
-            segment = data[off_i:off_i + dur_i]
-            if segment.shape[0] == 0:
-                continue
-            segment = _resample(segment, src_sr, sr)
-            segment = _apply_gain_and_fades(
-                segment,
-                max(0.0, _finite("gain", clip.get("gain", 1.0))),
-                max(0.0, _finite("fade_in", clip.get("fade_in") or 0.0)),
-                max(0.0, _finite("fade_out", clip.get("fade_out") or 0.0)),
-                sr,
-            )
-            pos = int(round(_finite("start_sec", clip.get("start_sec") or 0.0) * sr)) - start_sample
-            if pos >= window_len:
-                continue
-            if pos < 0:
-                segment = segment[-pos:]
-                pos = 0
-            take = min(segment.shape[0], window_len - pos)
-            if take <= 0:
-                continue
-            segment = segment[:take]
-            segment[:, 0] *= channel_gains[0]
-            segment[:, 1] *= channel_gains[1]
-            buffer[pos:pos + take] += segment
+        _render_track(track, buffer, outputs_dir, project["id"], start_sample, sr)
 
     master_gain = max(0.0, _finite("master_gain", project.get("master_gain", 1.0)))
     buffer *= master_gain
@@ -489,4 +472,167 @@ def mixdown(
         "sample_rate": sr,
         "channels": TARGET_CHANNELS,
         "size_mb": round(out_path.stat().st_size / (1024 * 1024), 2),
+    }
+
+
+def _track_audible(track: dict[str, Any], any_soloed: bool) -> bool:
+    """Mute wins over solo; solo gates everything only when an unmuted track is soloed."""
+    if bool(track.get("muted")):
+        return False
+    if any_soloed and not bool(track.get("soloed")):
+        return False
+    return True
+
+
+def _has_content(tracks: list[dict[str, Any]]) -> bool:
+    for track in tracks:
+        if track.get("clips"):
+            return True
+        if str(track.get("kind") or "audio") == "midi" and track.get("notes"):
+            return True
+    return False
+
+
+def _export_window(
+    project: dict[str, Any],
+    start_sec: Optional[float],
+    end_sec: Optional[float],
+) -> tuple[int, int]:
+    """Resolve the requested range to a sample window, clamped to the project."""
+    tracks = project.get("tracks") or []
+    duration = _finite("Project duration", project_duration(tracks))
+    start = 0.0 if start_sec is None else _finite("start_sec", start_sec)
+    end = duration if end_sec is None else _finite("end_sec", end_sec)
+    # Intersect the requested range with the project timeline.
+    start = max(0.0, start)
+    end = min(end, duration)
+    if start >= end:
+        raise ValueError("Invalid export range.")
+    if end - start > MAX_EXPORT_SECONDS:
+        raise ValueError(f"Export range must be at most {MAX_EXPORT_SECONDS:.0f} seconds.")
+    start_sample = int(round(start * TARGET_SAMPLE_RATE))
+    end_sample = max(start_sample + 1, int(round(end * TARGET_SAMPLE_RATE)))
+    return start_sample, end_sample
+
+
+def _render_track(
+    track: dict[str, Any],
+    buffer: np.ndarray,
+    outputs_dir: Path,
+    project_id: str,
+    start_sample: int,
+    sample_rate: int,
+) -> None:
+    """Render one track (audio clips or MIDI notes) into the export window."""
+    automation = track.get("automation") or {}
+    volume = max(0.0, _finite("volume", track.get("volume", 1.0)))
+    pan = _finite("pan", track.get("pan") or 0.0)
+
+    if str(track.get("kind") or "audio") == "midi":
+        _render_midi_track(
+            track.get("notes") or [],
+            track.get("synth") or {},
+            buffer,
+            start_sample,
+            sample_rate,
+            automation,
+            volume,
+            pan,
+        )
+        return
+
+    window_len = buffer.shape[0]
+    for clip in track.get("clips") or []:
+        path = resolve_source(str(clip["source"]), outputs_dir, project_id)
+        if not path.is_file():
+            raise ValueError(f"Clip source not found: {clip['source']}")
+        data, src_sr = _read_stereo(path)
+        offset = max(0.0, _finite("offset_sec", clip.get("offset_sec") or 0.0))
+        clip_duration = max(0.0, _finite("duration_sec", clip.get("duration_sec") or 0.0))
+        off_i = int(round(offset * src_sr))
+        dur_i = int(round(clip_duration * src_sr))
+        segment = data[off_i:off_i + dur_i]
+        if segment.shape[0] == 0:
+            continue
+        # reverse first, then loop-tile the (possibly reversed) slice.
+        if bool(clip.get("reverse")):
+            segment = segment[::-1]
+        if bool(clip.get("loop")) and segment.shape[0] < dur_i:
+            repeats = int(math.ceil(dur_i / segment.shape[0]))
+            segment = np.tile(segment, (repeats, 1))[:dur_i]
+        segment = _resample(segment, src_sr, sample_rate)
+        segment = _apply_gain_and_fades(
+            segment,
+            max(0.0, _finite("gain", clip.get("gain", 1.0))),
+            max(0.0, _finite("fade_in", clip.get("fade_in") or 0.0)),
+            max(0.0, _finite("fade_out", clip.get("fade_out") or 0.0)),
+            sample_rate,
+        )
+        pos = int(round(_finite("start_sec", clip.get("start_sec") or 0.0) * sample_rate)) - start_sample
+        if pos >= window_len:
+            continue
+        if pos < 0:
+            segment = segment[-pos:]
+            pos = 0
+        take = min(segment.shape[0], window_len - pos)
+        if take <= 0:
+            continue
+        segment = segment[:take]
+        times = np.arange(start_sample + pos, start_sample + pos + take, dtype=np.float64) / sample_rate
+        left, right = _segment_gains(automation, times, volume, pan)
+        segment[:, 0] *= left
+        segment[:, 1] *= right
+        buffer[pos:pos + take] += segment
+
+
+def render_stems(
+    project: dict[str, Any],
+    outputs_dir: Path,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+) -> dict[str, Any]:
+    """Render every track to its own unmastered WAV and zip them into outputs/.
+
+    Mute/solo gates apply per track (a gated track becomes a silent stem) and
+    automation/volume/pan are baked in. Master gain is intentionally NOT applied.
+    """
+    tracks = project.get("tracks") or []
+    if not tracks:
+        raise ValueError("Project has no tracks to export.")
+    if not _has_content(tracks):
+        raise ValueError("Project has no clips or MIDI notes to export.")
+    sr = TARGET_SAMPLE_RATE
+    start_sample, end_sample = _export_window(project, start_sec, end_sec)
+    window_len = end_sample - start_sample
+    any_soloed = any(bool(t.get("soloed")) and not bool(t.get("muted")) for t in tracks)
+
+    outputs_dir = Path(outputs_dir)
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = int(time.time() * 1000)
+    filename = f"project_{project['id']}_{stamp}_{uuid.uuid4().hex[:8]}_stems.zip"
+    zip_path = outputs_dir / filename
+    files: list[str] = []
+    temp_dir = Path(tempfile.mkdtemp(prefix="dk_stems_"))
+    try:
+        for index, track in enumerate(tracks, start=1):
+            buffer = np.zeros((window_len, TARGET_CHANNELS), dtype=np.float32)
+            if _track_audible(track, any_soloed):
+                _render_track(track, buffer, outputs_dir, project["id"], start_sample, sr)
+            np.clip(buffer, -1.0, 1.0, out=buffer)
+            safe = Path(sanitize_filename(track.get("name") or f"Track {index}")).stem or "track"
+            name = f"{index:02d}_{safe}.wav"
+            sf.write(str(temp_dir / name), buffer, sr, subtype="PCM_16", format="WAV")
+            files.append(name)
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name in files:
+                archive.write(temp_dir / name, arcname=name)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    return {
+        "filename": filename,
+        "url": f"/outputs/{filename}",
+        "files": files,
+        "duration": round(window_len / sr, 3),
+        "mode": "stems",
     }

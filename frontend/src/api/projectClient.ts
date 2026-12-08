@@ -5,6 +5,7 @@ import type {
   ProjectClipCreate,
   ProjectClipPatch,
   ProjectCreate,
+  ProjectExportMode,
   ProjectExportResult,
   ProjectPatch,
   ProjectSummary,
@@ -113,8 +114,20 @@ export const projectApi = {
 
   exportProject: (
     projectId: string,
-    range: { start_sec?: number; end_sec?: number } = {},
-  ) => request<ProjectExportResult>(`${projectPath(projectId)}/export`, send("POST", range)),
+    body: { start_sec?: number; end_sec?: number; mode?: ProjectExportMode } = {},
+  ) => request<ProjectExportResult>(`${projectPath(projectId)}/export`, send("POST", body)),
+
+  importMidi: (projectId: string, trackId: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<ProjectTrack>(
+      `${projectPath(projectId)}/tracks/${encodeURIComponent(trackId)}/import-midi`,
+      { method: "POST", body: form },
+    );
+  },
+
+  exportMidiUrl: (projectId: string, trackId: string) =>
+    `${projectPath(projectId)}/tracks/${encodeURIComponent(trackId)}/export-midi`,
 };
 
 export type ProjectApi = typeof projectApi;
