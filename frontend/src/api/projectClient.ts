@@ -5,6 +5,7 @@ import type {
   ProjectClipCreate,
   ProjectClipPatch,
   ProjectCreate,
+  ProjectDuplicate,
   ProjectExportMode,
   ProjectExportResult,
   ProjectPatch,
@@ -59,6 +60,11 @@ export const projectApi = {
   list: () => request<ProjectSummary[]>(BASE),
 
   create: (body: ProjectCreate = {}) => request<Project>(BASE, send("POST", body)),
+
+  duplicateProject: (projectId: string, name?: string) => {
+    const body: ProjectDuplicate = name === undefined ? {} : { name };
+    return request<Project>(`${projectPath(projectId)}/duplicate`, send("POST", body));
+  },
 
   get: (projectId: string) => request<Project>(projectPath(projectId)),
 

@@ -49,6 +49,7 @@ interface ChainEntry {
 }
 
 const MAX_MIDI_CACHE = 24;
+const MAX_CACHE_BYTES = 256 * 1024 * 1024;
 const WAVEFORMS: OscillatorType[] = ["sine", "square", "sawtooth", "triangle"];
 
 function clamp(value: number, min: number, max: number): number {
@@ -57,6 +58,26 @@ function clamp(value: number, min: number, max: number): number {
 
 function round4(value: number): number {
   return Math.round(value * 10000) / 10000;
+}
+
+/** Linear resample to exactly `nOut` samples (mirrors backend `_resample_to`). */
+function resampleChannel(input: Float32Array, nOut: number): Float32Array {
+  if (nOut <= 0 || input.length === 0) return new Float32Array(0);
+  if (input.length === nOut) return Float32Array.from(input);
+  const out = new Float32Array(nOut);
+  if (nOut === 1) {
+    out[0] = input[0];
+    return out;
+  }
+  const step = (input.length - 1) / (nOut - 1);
+  for (let i = 0; i < nOut; i++) {
+    const pos = i * step;
+    const lo = Math.floor(pos);
+    const hi = Math.min(input.length - 1, lo + 1);
+    const frac = pos - lo;
+    out[i] = input[lo] * (1 - frac) + input[hi] * frac;
+  }
+  return out;
 }
 
 function effectsKey(effects: EffectConfig[] | undefined): string {
@@ -187,8 +208,12 @@ export class AudioEngine {
   private voices: Voice[] = [];
   private chains = new Map<string, ChainEntry>();
   private bufferCache = new Map<string, Promise<AudioBuffer>>();
+  private bufferCacheSizes = new Map<string, number>();
+  private bufferCacheBytes = 0;
   private midiCache = new Map<string, Promise<AudioBuffer>>();
   private transformedCache = new Map<string, Promise<AudioBuffer>>();
+  private transformedCacheSizes = new Map<string, number>();
+  private transformedCacheBytes = 0;
   private analyser: AnalyserNode | null = null;
   private endTimer: number | null = null;
   private onEnded: (() => void) | null = null;
@@ -245,11 +270,14 @@ export class AudioEngine {
       const res = await fetch(clipSourceUrl(source));
       if (!res.ok) throw new Error(`Could not load audio (${res.status})`);
       const data = await res.arrayBuffer();
-      return ctx.decodeAudioData(data);
+      const buffer = await ctx.decodeAudioData(data);
+      this.recordBufferSize(source, buffer);
+      return buffer;
     })();
 
     pending.catch(() => {
       this.bufferCache.delete(source);
+      this.forgetBufferSize(source);
     });
     this.bufferCache.set(source, pending);
     return pending;
@@ -261,7 +289,8 @@ export class AudioEngine {
    * source + loop + reverse + duration (+ offset, which also shapes it).
    */
   private getClipBuffer(clip: ProjectClip): Promise<AudioBuffer> {
-    if (!clip.loop && !clip.reverse) return this.decode(clip.source);
+    const hasPitch = Math.abs(clip.pitch_semitones ?? 0) > 1e-6;
+    if (!clip.loop && !clip.reverse && !hasPitch) return this.decode(clip.source);
 
     const key = [
       clip.source,
@@ -269,22 +298,22 @@ export class AudioEngine {
       clip.reverse ? "rev" : "fwd",
       round4(clip.duration_sec),
       round4(clip.offset_sec),
+      round4(clip.pitch_semitones ?? 0),
     ].join(":");
     const cached = this.transformedCache.get(key);
     if (cached) return cached;
 
     const pending = (async () => {
       const source = await this.decode(clip.source);
-      return this.transformClipBuffer(source, clip);
+      const buffer = this.transformClipBuffer(source, clip);
+      this.recordTransformedSize(key, buffer);
+      return buffer;
     })();
     pending.catch(() => {
       this.transformedCache.delete(key);
+      this.forgetTransformedSize(key);
     });
     this.transformedCache.set(key, pending);
-    if (this.transformedCache.size > 32) {
-      const oldest = this.transformedCache.keys().next().value;
-      if (oldest !== undefined) this.transformedCache.delete(oldest);
-    }
     return pending;
   }
 
@@ -297,17 +326,26 @@ export class AudioEngine {
     const available = Math.max(0, source.length - offset);
     if (available === 0) return out;
 
-    // Match the backend: the loop unit is the (possibly truncated) source
-    // slice from the clip offset; reverse that slice, then tile it.
-    const period = Math.min(available, total);
-    const fill = clip.loop ? total : period;
+    const pitch = Math.min(24, Math.max(-24, clip.pitch_semitones || 0));
+    const ratio = 2 ** (pitch / 12);
+    // Mirror the backend: consume ratio× the clip length from the source,
+    // resample it back to (at most) the clip length, then reverse and loop.
+    const consume = Math.max(1, Math.round(total * ratio));
+    const sliceLength = Math.min(available, consume);
+    if (sliceLength <= 0) return out;
+    const targetLength = Math.min(total, Math.max(1, Math.round(sliceLength / ratio)));
+
     for (let channel = 0; channel < source.numberOfChannels; channel++) {
       const src = source.getChannelData(channel);
+      const slice = src.subarray(offset, offset + sliceLength);
+      const resampled = resampleChannel(slice, targetLength);
+      if (clip.reverse) resampled.reverse();
       const dst = out.getChannelData(channel);
-      for (let i = 0; i < fill; i++) {
-        const within = clip.loop ? i % period : i;
-        const index = offset + (clip.reverse ? period - 1 - within : within);
-        dst[i] = index >= 0 && index < src.length ? src[index] : 0;
+      if (clip.loop && targetLength < total) {
+        for (let i = 0; i < total; i++) dst[i] = resampled[i % targetLength];
+      } else {
+        const fill = Math.min(targetLength, total);
+        for (let i = 0; i < fill; i++) dst[i] = resampled[i];
       }
     }
     return out;
@@ -554,7 +592,9 @@ export class AudioEngine {
       const buffer = audioBuffers[index];
       if (!buffer) return;
       const destination = this.getChain(track.id, track.effects, ctx, master);
-      const transformed = Boolean(clip.loop || clip.reverse);
+      const transformed =
+        Boolean(clip.loop || clip.reverse) ||
+        Math.abs(clip.pitch_semitones ?? 0) > 1e-6;
       this.scheduleSegment({
         buffer,
         timelineStart: clip.start_sec,
@@ -612,6 +652,7 @@ export class AudioEngine {
       this.onEnded = null;
       this.disconnectVoices();
       this.disposeChains();
+      this.clearTransformedCache();
       ended?.();
     }, delayMs);
 
@@ -647,6 +688,7 @@ export class AudioEngine {
     }
     this.voices = [];
     this.disposeChains();
+    this.clearTransformedCache();
     return this.startPosition;
   }
 
@@ -722,6 +764,64 @@ export class AudioEngine {
     this.voices = [];
   }
 
+  private recordBufferSize(source: string, buffer: AudioBuffer): void {
+    if (!this.bufferCache.has(source)) return;
+    const bytes = buffer.length * buffer.numberOfChannels * 4;
+    const previous = this.bufferCacheSizes.get(source) ?? 0;
+    this.bufferCacheBytes += bytes - previous;
+    this.bufferCacheSizes.set(source, bytes);
+    this.trimBufferCache();
+  }
+
+  private forgetBufferSize(source: string): void {
+    const bytes = this.bufferCacheSizes.get(source) ?? 0;
+    this.bufferCacheSizes.delete(source);
+    this.bufferCacheBytes = Math.max(0, this.bufferCacheBytes - bytes);
+  }
+
+  private trimBufferCache(): void {
+    while (this.bufferCacheBytes > MAX_CACHE_BYTES && this.bufferCache.size > 1) {
+      const oldest = this.bufferCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.bufferCache.delete(oldest);
+      this.forgetBufferSize(oldest);
+    }
+  }
+
+  private recordTransformedSize(key: string, buffer: AudioBuffer): void {
+    if (!this.transformedCache.has(key)) return;
+    const bytes = buffer.length * buffer.numberOfChannels * 4;
+    const previous = this.transformedCacheSizes.get(key) ?? 0;
+    this.transformedCacheBytes += bytes - previous;
+    this.transformedCacheSizes.set(key, bytes);
+    this.trimTransformedCache();
+  }
+
+  private forgetTransformedSize(key: string): void {
+    const bytes = this.transformedCacheSizes.get(key) ?? 0;
+    this.transformedCacheSizes.delete(key);
+    this.transformedCacheBytes = Math.max(0, this.transformedCacheBytes - bytes);
+  }
+
+  private trimTransformedCache(): void {
+    while (
+      (this.transformedCacheBytes > MAX_CACHE_BYTES || this.transformedCache.size > 64) &&
+      this.transformedCache.size > 1
+    ) {
+      const oldest = this.transformedCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.transformedCache.delete(oldest);
+      this.forgetTransformedSize(oldest);
+    }
+  }
+
+  /** Drop precomputed clip buffers (project switch / transport stop). */
+  clearTransformedCache(): void {
+    this.transformedCache.clear();
+    this.transformedCacheSizes.clear();
+    this.transformedCacheBytes = 0;
+  }
+
   destroy(): void {
     this.stop();
     if (this.ctx) {
@@ -731,8 +831,10 @@ export class AudioEngine {
       void ctx.close().catch(() => {});
     }
     this.bufferCache.clear();
+    this.bufferCacheSizes.clear();
+    this.bufferCacheBytes = 0;
     this.midiCache.clear();
-    this.transformedCache.clear();
+    this.clearTransformedCache();
     this.analyser = null;
   }
 }

@@ -21,6 +21,7 @@ export interface ProjectClip {
   fade_out: number;
   loop: boolean;
   reverse: boolean;
+  pitch_semitones: number;
   created_at: string | number;
 }
 
@@ -82,6 +83,10 @@ export interface ProjectCreate {
   bpm?: number;
 }
 
+export interface ProjectDuplicate {
+  name?: string;
+}
+
 export interface ProjectPatch {
   name?: string;
   bpm?: number;
@@ -127,6 +132,7 @@ export interface ProjectClipPatch {
   fade_out?: number;
   loop?: boolean;
   reverse?: boolean;
+  pitch_semitones?: number;
 }
 
 export type ProjectExportMode = "mix" | "stems";

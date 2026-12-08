@@ -4,6 +4,7 @@ import {
   Download,
   Layers,
   Loader2,
+  Mic,
   Piano,
   Scissors,
   SlidersHorizontal,
@@ -13,6 +14,7 @@ import {
 import { api } from "../../api/client";
 import { projectApi } from "../../api/projectClient";
 import { AudioEngine } from "../../lib/audioEngine";
+import type { StudioCommand } from "../../lib/commands";
 import type { EffectConfig } from "../../lib/effects";
 import type { SynthNote } from "../../lib/synth";
 import {
@@ -35,6 +37,8 @@ import { MixerPanel } from "./MixerPanel";
 import { PianoRoll } from "./PianoRoll";
 import { ProjectRail } from "./ProjectRail";
 import { Timeline } from "./Timeline";
+import { CommandBar } from "./CommandBar";
+import { RecorderPanel } from "./RecorderPanel";
 
 interface StudioWorkspaceProps {
   projectId: string | null;
@@ -139,6 +143,7 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
   const [stemJobs, setStemJobs] = useState<StemJobEntry[]>([]);
   const [stemPolling, setStemPolling] = useState(false);
   const [splitting, setSplitting] = useState(false);
+  const [recorderOpen, setRecorderOpen] = useState(false);
 
   const engineRef = useRef<AudioEngine | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -626,6 +631,15 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
     [project, selectedTrackId],
   );
 
+  const selectedClip: ProjectClip | null = useMemo(() => {
+    if (!project || !selectedClipId) return null;
+    for (const track of project.tracks) {
+      const clip = track.clips.find((candidate) => candidate.id === selectedClipId);
+      if (clip) return clip;
+    }
+    return null;
+  }, [project, selectedClipId]);
+
   const persistEdit = useCallback(
     async (edit: PendingEdit) => {
       if (mountedRef.current) setBusy(true);
@@ -932,43 +946,61 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
     [projectId, syncSummary, mergePendingEdits],
   );
 
+  const ensureAudioTrackId = useCallback(async (): Promise<string> => {
+    if (!projectId) throw new Error("Select a project first.");
+    const audioTracks = project?.tracks.filter((track) => track.kind !== "midi") ?? [];
+    // Never attach audio to a MIDI track: prefer the selected clip's audio
+    // track, else any audio track, else create one.
+    const selectedClipTrack = selectedClip
+      ? audioTracks.find((track) => track.id === selectedClip.track_id)
+      : undefined;
+    const existing = selectedClipTrack?.id ?? audioTracks[0]?.id;
+    if (existing) return existing;
+    const created = await projectApi.addTrack(projectId, { name: "Audio", kind: "audio" });
+    return created.id;
+  }, [projectId, project, selectedClip]);
+
+  const importAudioFile = useCallback(
+    async (file: File): Promise<void> => {
+      if (!projectId) throw new Error("Select a project first.");
+      setBusy(true);
+      try {
+        const uploaded = await api.uploadAudio(file);
+        const trackId = await ensureAudioTrackId();
+        const body: ProjectClipCreate = {
+          source: uploaded.path,
+          start_sec: playhead,
+          offset_sec: 0,
+        };
+        if (uploaded.duration > 0) body.duration_sec = uploaded.duration;
+        await projectApi.addClip(projectId, trackId, body);
+        await loadProject(projectId);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [projectId, playhead, ensureAudioTrackId, loadProject],
+  );
+
   const handleUploadAudio = useCallback(
     (file: File) => {
-      void (async () => {
-        if (!projectId) return;
-        setBusy(true);
-        try {
-          const uploaded = await api.uploadAudio(file);
-          const selectedClip = selectedClipId
-            ? project?.tracks.flatMap((track) => track.clips).find((clip) => clip.id === selectedClipId)
-            : undefined;
-          const audioTracks = project?.tracks.filter((track) => track.kind !== "midi") ?? [];
-          // Never attach audio to a MIDI track: prefer the selected clip's
-          // audio track, else any audio track, else create one.
-          const selectedClipTrack = selectedClip
-            ? audioTracks.find((track) => track.id === selectedClip.track_id)
-            : undefined;
-          let targetTrackId = selectedClipTrack?.id ?? audioTracks[0]?.id;
-          if (!targetTrackId) {
-            const created = await projectApi.addTrack(projectId, { name: "Audio", kind: "audio" });
-            targetTrackId = created.id;
-          }
-          const body: ProjectClipCreate = {
-            source: uploaded.path,
-            start_sec: playhead,
-            offset_sec: 0,
-          };
-          if (uploaded.duration > 0) body.duration_sec = uploaded.duration;
-          await projectApi.addClip(projectId, targetTrackId, body);
-          await loadProject(projectId);
-        } catch (e) {
-          setError(errorText(e));
-        } finally {
-          setBusy(false);
-        }
-      })();
+      void importAudioFile(file).catch((e: unknown) => setError(errorText(e)));
     },
-    [projectId, project, selectedClipId, playhead, loadProject],
+    [importAudioFile],
+  );
+
+  const handleRecorded = useCallback(
+    async (file: File): Promise<void> => {
+      try {
+        await importAudioFile(file);
+      } catch (e) {
+        const message = errorText(e);
+        setError(message);
+        // RecorderPanel shows rejected messages inline as well.
+        throw new Error(message);
+      }
+    },
+    [importAudioFile],
   );
 
   const handleSplitClip = useCallback(
@@ -1063,14 +1095,125 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
     [],
   );
 
-  const selectedClip: ProjectClip | null = useMemo(() => {
-    if (!project || !selectedClipId) return null;
-    for (const track of project.tracks) {
-      const clip = track.clips.find((candidate) => candidate.id === selectedClipId);
-      if (clip) return clip;
-    }
-    return null;
-  }, [project, selectedClipId]);
+  const handleSetBpm = useCallback(
+    (bpm: number) => {
+      void runAction(async () => {
+        if (!projectId) return;
+        const updated = await projectApi.update(projectId, { bpm });
+        setProject(mergePendingEdits(updated));
+        syncSummary(updated);
+      });
+    },
+    [projectId, runAction, mergePendingEdits, syncSummary],
+  );
+
+  const handleAddNamedTrack = useCallback(
+    (name: string, kind: "audio" | "midi") => {
+      void runAction(async () => {
+        if (!projectId) return;
+        const created = await projectApi.addTrack(projectId, { name, kind });
+        await reload();
+        setSelectedTrackId(created.id);
+        if (kind === "midi") setEditorTab("piano");
+      });
+    },
+    [projectId, runAction, reload],
+  );
+
+  const clipIdAt = useCallback(
+    (at: number): string | null => {
+      if (!project) return null;
+      const contains = (clip: ProjectClip) =>
+        at > clip.start_sec && at < clip.start_sec + clip.duration_sec;
+      if (selectedClipId) {
+        const selected = project.tracks
+          .flatMap((track) => track.clips)
+          .find((clip) => clip.id === selectedClipId);
+        if (selected && contains(selected)) return selected.id;
+      }
+      const onSelectedTrack = selectedTrack?.clips.find(contains);
+      if (onSelectedTrack) return onSelectedTrack.id;
+      return project.tracks.flatMap((track) => track.clips).find(contains)?.id ?? null;
+    },
+    [project, selectedClipId, selectedTrack],
+  );
+
+  const handleCommand = useCallback(
+    (cmd: StudioCommand) => {
+      switch (cmd.type) {
+        case "rename-track":
+          handleTrackPatch(cmd.trackId, { name: cmd.name });
+          return;
+        case "set-bpm":
+          handleSetBpm(cmd.bpm);
+          return;
+        case "add-track":
+          handleAddNamedTrack(cmd.name, cmd.kind);
+          return;
+        case "mute-track":
+          handleTrackPatch(cmd.trackId, { muted: cmd.muted });
+          return;
+        case "solo-track":
+          handleTrackPatch(cmd.trackId, { soloed: cmd.soloed });
+          return;
+        case "set-volume":
+          handleTrackPatch(cmd.trackId, { volume: cmd.volume });
+          return;
+        case "split": {
+          const clipId = clipIdAt(cmd.at);
+          if (!clipId) {
+            setError(`No clip at ${cmd.at.toFixed(2)}s to split.`);
+            return;
+          }
+          handleSplitClip(clipId, cmd.at);
+          return;
+        }
+        case "help":
+        case "unknown":
+          return;
+      }
+    },
+    [handleTrackPatch, handleSetBpm, handleAddNamedTrack, clipIdAt, handleSplitClip],
+  );
+
+  const commandTracks = useMemo(
+    () =>
+      project?.tracks.map((track) => ({
+        id: track.id,
+        name: track.name,
+        kind: track.kind === "midi" ? ("midi" as const) : ("audio" as const),
+      })) ?? [],
+    [project],
+  );
+
+  const handleDuplicateProject = useCallback(
+    async (id: string): Promise<boolean> => {
+      setBusy(true);
+      try {
+        haltPlayback();
+        const copy = await projectApi.duplicateProject(id);
+        setProjects(await projectApi.list());
+        setProject(copy);
+        setSelectedClipId(null);
+        setSelectedTrackId(null);
+        setPlayhead(0);
+        setExportResult(null);
+        onProjectIdChange(copy.id);
+        return true;
+      } catch (e) {
+        setError(errorText(e));
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [haltPlayback, onProjectIdChange],
+  );
+
+  // Project switches must not keep transformed clip buffers alive.
+  useEffect(() => {
+    engineRef.current?.clearTransformedCache();
+  }, [projectId]);
 
   const selectedClipTrack = useMemo(() => {
     if (!project || !selectedClip) return null;
@@ -1120,9 +1263,10 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
           onCreate={handleCreateProject}
           onRename={handleRenameProject}
           onDelete={handleDeleteProject}
+          onDuplicate={handleDuplicateProject}
         />
 
-        <div className="flex-1 min-w-0 flex flex-col min-h-0">
+        <div className="flex-1 min-w-0 flex flex-col min-h-0 relative">
           <Timeline
             project={project}
             loading={projectLoading && !project}
@@ -1150,6 +1294,16 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
             onExport={handleExport}
             onError={reportError}
           />
+
+          {project && (
+            <CommandBar
+              tracks={commandTracks}
+              bpm={project.bpm}
+              playheadSec={playhead}
+              onCommand={handleCommand}
+              className="shrink-0 px-2 pb-2"
+            />
+          )}
 
           {project && (
             <section
@@ -1260,6 +1414,18 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
                     </a>
                   </>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setRecorderOpen((v) => !v)}
+                  aria-pressed={recorderOpen}
+                  aria-expanded={recorderOpen}
+                  aria-label="Toggle recorder panel"
+                  title="Recorder"
+                  className="kiln-btn-ghost px-1.5 shrink-0"
+                  style={{ minHeight: 24 }}
+                >
+                  <Mic className="w-3 h-3" />
+                </button>
               </div>
 
               <div className="flex-1 min-h-0">
@@ -1413,6 +1579,12 @@ export function StudioWorkspace({ projectId, onProjectIdChange }: StudioWorkspac
                 )}
               </div>
             </section>
+          )}
+
+          {project && recorderOpen && (
+            <div className="absolute right-2 bottom-2 z-40 w-80 max-w-[calc(100%-1rem)]">
+              <RecorderPanel onRecorded={handleRecorded} className="shadow-lg" />
+            </div>
           )}
         </div>
 

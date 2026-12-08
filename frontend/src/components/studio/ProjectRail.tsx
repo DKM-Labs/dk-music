@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   Check,
+  Copy,
   FolderPlus,
   Loader2,
   Music4,
@@ -19,6 +20,7 @@ interface ProjectRailProps {
   onCreate: (name: string) => Promise<boolean>;
   onRename: (projectId: string, name: string) => Promise<boolean>;
   onDelete: (projectId: string) => Promise<boolean>;
+  onDuplicate: (projectId: string) => Promise<boolean>;
 }
 
 function fmtDuration(sec: number): string {
@@ -37,6 +39,7 @@ export function ProjectRail({
   onCreate,
   onRename,
   onDelete,
+  onDuplicate,
 }: ProjectRailProps) {
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
@@ -82,6 +85,18 @@ export function ProjectRail({
     try {
       const ok = await onDelete(projectId);
       if (ok) setConfirmId(null);
+    } catch {
+      // Parent surfaces failures in the workspace error banner.
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const submitDuplicate = async (projectId: string) => {
+    if (pending) return;
+    setPending(true);
+    try {
+      await onDuplicate(projectId);
     } catch {
       // Parent surfaces failures in the workspace error banner.
     } finally {
@@ -229,6 +244,17 @@ export function ProjectRail({
                           {project.bpm} BPM · {project.track_count} trk · {project.clip_count} clips ·{" "}
                           {fmtDuration(project.duration)}
                         </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label={`Duplicate ${project.name}`}
+                        onClick={() => void submitDuplicate(project.id)}
+                        className="kiln-btn-ghost px-1"
+                        style={{ minHeight: 22 }}
+                        disabled={pending}
+                      >
+                        <Copy className="w-3 h-3" />
                       </button>
 
                       <button

@@ -455,6 +455,17 @@ export function MixerPanel({
                 onCommit={(value) => onClipPatch(selectedClip.id, { gain: value })}
               />
               <NumberField
+                key={`${selectedClip.id}-pitch`}
+                label="Pitch (st)"
+                value={selectedClip.pitch_semitones ?? 0}
+                min={-24}
+                max={24}
+                step={1}
+                onCommit={(value) =>
+                  onClipPatch(selectedClip.id, { pitch_semitones: value })
+                }
+              />
+              <NumberField
                 key={`${selectedClip.id}-fadein`}
                 label="Fade in (s)"
                 value={selectedClip.fade_in}

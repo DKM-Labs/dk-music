@@ -34,7 +34,9 @@ DK Music Studio provides an obsidian dark DAW interface for local music synthesi
   - Built-in model catalog with on-demand package installation via `audio_cpp/tools/model_manager_v2.py` and manual GPU VRAM unloading (`/api/models/unload`).
 - **Studio DAW Workspace (`/api/projects`)**
   - Multitrack timeline with snap-to-grid clip move/trim, split-at-playhead, seekable ruler, zoom, per-track lanes, and volume/pan automation lanes.
-  - Mixer with master gain, per-track volume/pan/mute/solo, and a live peak/RMS master meter; clip inspector for start, offset, duration, gain, fades, loop, and reverse.
+  - Mixer with master gain, per-track volume/pan/mute/solo, and a live peak/RMS master meter; clip inspector for start, offset, duration, gain, fades, loop, reverse, and pitch (−24 to +24 semitones).
+  - Chat-style command bar (rename track, BPM, add track, mute/solo, volume, split at playhead, help) and a microphone recorder that converts takes to WAV and adds them at the playhead.
+  - One-click project duplication (tracks, clips, and asset files) and bounded playback/transform caches.
   - MIDI tracks with a C4–C6 piano roll and a built-in subtractive synth (sine/triangle/sawtooth/square + ADSR), plus Standard MIDI File import/export.
   - Serial effects rack (reverb, delay, compressor, 3-band EQ, distortion, chorus) with bypass, reorder, and remove; effects are playback-only and not baked into exports.
   - Stem splitting through the ACE-Step `extract` route (12 ACE stems) and mix/stem/range export to 48 kHz stereo WAV or a per-track stems ZIP.
@@ -113,7 +115,8 @@ dk-music/
 └── tests/
     ├── test_backend.py        # Automated SQLite, audio, cover, Studio, and API tests
     ├── test_stem_split.py     # Stem payload, job registration, and grouping tests
-    └── test_midi_utils.py     # SMF round-trip, tempo, running-status, and error tests
+    ├── test_midi_utils.py     # SMF round-trip, tempo, running-status, and error tests
+    └── test_studio_integration.py # End-to-end Studio project, export, and error-contract flows
 ```
 
 ---
@@ -227,20 +230,24 @@ Switch between **Compose** and **Studio** with the workspace toggle in the top t
 
 - A **project** has a name, BPM (default 120), master gain, and a computed duration (the end of the last clip or MIDI note).
 - Each project holds ordered **tracks** of kind `audio` or `midi`. Audio tracks hold **clips**; MIDI tracks hold **notes**.
-- A **clip** references an audio source inside the project's asset directory plus start, offset, duration, gain, fade in/out, loop, and reverse.
+- A **clip** references an audio source inside the project's asset directory plus start, offset, duration, gain, fade in/out, loop, reverse, and pitch (−24 to +24 semitones). Pitch resamples the source by `2^(pitch/12)` and back to the clip duration, so the duration never changes; it is applied before reverse and loop.
 - A **MIDI track** stores notes (`midi`, start, duration, velocity), a synth patch, effects, and automation.
-- Projects live in the `projects`, `project_tracks`, and `project_clips` tables (tracks and clips cascade on delete); idempotent migrations add newer track JSON fields (effects, notes, synth, automation) and clip loop/reverse columns to existing databases.
+- Projects live in the `projects`, `project_tracks`, and `project_clips` tables (tracks and clips cascade on delete); idempotent migrations add newer track JSON fields (effects, notes, synth, automation) and clip loop/reverse/pitch columns to existing databases.
+- **Duplicate project** copies every track (effects, notes, synth, automation), every clip (loop, reverse, pitch), and the project's asset files into a new project, rewriting clip sources to the copy's asset directory. The copy is named `<name> (Copy)` unless a name is supplied.
 - Deleting a project removes its asset directory as well as its database rows. Per-track limits are 16 effects, 2000 MIDI notes, and 500 automation points per lane.
 
 ### Timeline and mixer
 
-- **Projects** are created, renamed, and deleted in the left project rail.
+- **Projects** are created, renamed, duplicated, and deleted in the left project rail.
 - **Tracks**: *Add track* creates an audio track; *Add MIDI track* creates a MIDI track named "Synth" and opens its piano roll.
 - **Transport**: Play/Pause and Stop live in the timeline toolbar; Space toggles playback when focus is not in a control.
 - **Clips**: drag a clip to move it (audio clips only land on audio tracks), drag either edge to trim, or use *Split* at the playhead. Edits snap to 0.25 s and zoom spans 12–480 px/s.
 - **Audio sources**: *Upload* sends a file through `/api/upload-audio` and attaches it as a clip at the playhead; *Import library track* copies a generated track and its audio into the project. A clip source referenced from `outputs/` or `uploads/` is imported into the project asset directory when the clip is created.
-- **Mixer**: master gain, per-track volume and pan, mute/solo, track delete, and a live peak/RMS master meter. The clip inspector edits start, offset, duration, gain, fade in/out, loop, and reverse.
-- **Automation**: toggle the automation lane on any track, choose Volume or Pan, click to add points, drag to move them, and double-click, right-click, or press Delete to remove. The envelope is applied during both playback and mixdown.
+- **Mixer**: master gain, per-track volume and pan, mute/solo, track delete, and a live peak/RMS master meter. The clip inspector edits start, offset, duration, gain, fade in/out, loop, reverse, and pitch.
+- **Command bar**: a chat-style input accepts `rename track 2 to Drums`, `bpm 128`, `add track Bass` / `add midi track Lead`, `mute`/`solo` (and `unmute`/`unsolo`), `volume Drums 0.5`, `split at 12.5` (or `split` at the playhead), and `help`; arrow keys walk the command history.
+- **Recorder**: record from the microphone with a live level meter, preview the take, convert it to WAV, and add it to the project as a clip at the playhead.
+- **Automation**: toggle the automation lane on any track, choose Volume or Pan, click to add points, drag to move them, and double-click, right-click, or press Delete to remove. The envelope is applied during both playback and mixdown. Automation PATCHes merge per lane: omitted lanes keep their stored points and an explicit empty list clears a lane.
+- **Memory bounds**: decoded sources and transformed (pitch/loop/reverse) clip buffers are trimmed against a 256 MB cache budget, with at most 64 transformed buffers.
 
 ### MIDI tracks
 
@@ -304,11 +311,12 @@ ACE-Step 1.5 adapters are trained from the **Training** tab in the Inspector dra
 | `/api/covers` | `POST` | Generate a deterministic seeded gradient cover PNG |
 | `/api/projects` | `GET`, `POST` | List project summaries or create a project (`201 Created`) |
 | `/api/projects/{id}` | `GET`, `PATCH`, `DELETE` | Get a full project, update name/BPM/master gain, or delete it with its assets |
+| `/api/projects/{id}/duplicate` | `POST` | Duplicate a project with its tracks, clips, and asset files (optional `name`; `201 Created`) |
 | `/api/projects/{id}/tracks` | `POST` | Add an audio or MIDI track |
-| `/api/projects/{id}/tracks/{track_id}` | `PATCH`, `DELETE` | Update mixer, effects, notes, synth, or automation, or delete a track |
+| `/api/projects/{id}/tracks/{track_id}` | `PATCH`, `DELETE` | Update mixer, effects, notes, synth, or automation (omitted automation lanes keep their points), or delete a track |
 | `/api/projects/{id}/tracks/{track_id}/split-stems` | `POST` | Queue one ACE-Step `extract` job per stem (`202 Accepted`) |
 | `/api/projects/{id}/tracks/{track_id}/clips` | `POST` | Add an audio clip (imports the source from outputs/uploads if needed) |
-| `/api/projects/{id}/clips/{clip_id}` | `PATCH`, `DELETE` | Update a clip's track, timing, gain, fades, loop, or reverse, or delete it |
+| `/api/projects/{id}/clips/{clip_id}` | `PATCH`, `DELETE` | Update a clip's track, timing, gain, fades, loop, reverse, or pitch, or delete it |
 | `/api/projects/{id}/tracks/{track_id}/import-midi` | `POST` | Append notes from an uploaded `.mid`/`.midi` file to a MIDI track |
 | `/api/projects/{id}/tracks/{track_id}/export-midi` | `GET` | Download a MIDI track's notes as a format 1 SMF |
 | `/api/projects/{id}/import-track` | `POST` | Copy a library track into the project as an audio track and clip |
@@ -338,7 +346,7 @@ ACE-Step 1.5 adapters are trained from the **Training** tab in the Inspector dra
 
 ## Testing
 
-The backend test suite uses a `FakeEngine` double so all database, audio conversion, cover generation, FastAPI queue, Studio project/mixdown/export, stem-split, MIDI, and training tests run fast and offline without requiring a GPU or `audiocpp_server.exe`. Studio coverage spans project/track/clip CRUD, asset import, mixdown (gain, fades, mute/solo, pan, automation), mix/stem/range export, loop/reverse, MIDI import/export, stem-split payloads, and schema migrations across `tests/test_backend.py`, `tests/test_stem_split.py`, and `tests/test_midi_utils.py`. Training runs are exercised against a mock ACE-Step trainer script, so no real trainer checkout is needed either:
+The backend test suite uses a `FakeEngine` double so all database, audio conversion, cover generation, FastAPI queue, Studio project/mixdown/export, stem-split, MIDI, and training tests run fast and offline without requiring a GPU or `audiocpp_server.exe`. Studio coverage spans project/track/clip CRUD, asset import, mixdown (gain, fades, mute/solo, pan, automation), mix/stem/range export, loop/reverse, MIDI import/export, stem-split payloads, and schema migrations across `tests/test_backend.py`, `tests/test_studio_integration.py`, `tests/test_stem_split.py`, and `tests/test_midi_utils.py`. Training runs are exercised against a mock ACE-Step trainer script, so no real trainer checkout is needed either:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
